@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -15,10 +16,33 @@ import (
 	"github.com/weibaohui/k8m/pkg/constants"
 	"github.com/weibaohui/k8m/pkg/models"
 	"github.com/weibaohui/kom/kom"
+	"k8s.io/apimachinery/pkg/watch"
 )
 
+type fakeWatcher struct {
+	stopCalls int
+}
+
+func (watcher *fakeWatcher) Stop() {
+	watcher.stopCalls++
+}
+
+func (watcher *fakeWatcher) ResultChan() <-chan watch.Event {
+	events := make(chan watch.Event)
+	close(events)
+	return events
+}
+
 func kubeconfigForServer(server string) string {
-	return "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: " + server + "\n    insecure-skip-tls-verify: true\n  name: mock\ncontexts:\n- context:\n    cluster: mock\n    user: mock\n  name: mock\ncurrent-context: mock\nusers:\n- name: mock\n  user: {}\n"
+	return kubeconfigForServerWithProxy(server, "")
+}
+
+func kubeconfigForServerWithProxy(server, proxyURL string) string {
+	proxyLine := ""
+	if proxyURL != "" {
+		proxyLine = "\n    proxy-url: " + proxyURL
+	}
+	return "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: " + server + proxyLine + "\n    insecure-skip-tls-verify: true\n  name: mock\ncontexts:\n- context:\n    cluster: mock\n    user: mock\n  name: mock\ncurrent-context: mock\nusers:\n- name: mock\n  user: {}\n"
 }
 
 func mockClusterAPI(t *testing.T, versionStatus int) (*httptest.Server, *int) {
@@ -40,6 +64,19 @@ func mockClusterAPI(t *testing.T, versionStatus int) (*httptest.Server, *int) {
 	}))
 	t.Cleanup(target.Close)
 	return target, &requests
+}
+
+func approvedTargetFromURL(t *testing.T, targetURL string, ip net.IP) *approvedClusterTarget {
+	t.Helper()
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		t.Fatalf("解析测试目标失败: %v", err)
+	}
+	port := parsed.Port()
+	if port == "" {
+		port = "443"
+	}
+	return &approvedClusterTarget{Host: parsed.Hostname(), Port: port, IP: ip}
 }
 
 func TestUnregisterByClusterIDUpdatesClusterServiceState(t *testing.T) {
@@ -155,18 +192,19 @@ func TestDBScanRemovesMultipleMissingDBClustersWithoutShiftingIndexes(t *testing
 func TestDBScanCannotOverwriteSameIDMCPConfig(t *testing.T) {
 	mcpConfig := &ClusterConfig{
 		FileName:             "prod",
-		ContextName:          "ctx",
+		ContextName:          "mock",
 		Server:               "https://mcp.invalid",
 		ClusterConnectStatus: constants.ClusterConnectStatusConnected,
 		Source:               ClusterConfigSourceMCP,
 	}
 	clusterService := &clusterService{clusterConfigs: []*ClusterConfig{mcpConfig}}
 	dbConfig := &models.KubeConfig{
-		ID:      1,
-		Server:  "https://database.invalid",
-		User:    "user",
-		Cluster: "mock",
-		Content: kubeconfigForServer("https://database.invalid"),
+		ID:          1,
+		DisplayName: "prod",
+		Server:      "https://database.invalid",
+		User:        "mock",
+		Cluster:     "mock",
+		Content:     kubeconfigForServer("https://database.invalid"),
 	}
 
 	clusterService.scanClustersInDB([]*models.KubeConfig{dbConfig})
@@ -326,6 +364,263 @@ func TestConnectedClusterReplacementFailureRemovesOldKomClient(t *testing.T) {
 	}
 	if second.ClusterConnectStatus != constants.ClusterConnectStatusFailed || second.restConfig != nil || second.ServerVersion != "" {
 		t.Fatalf("失败后连接状态应一致: %#v", second)
+	}
+}
+
+func TestMCPRegistrationRejectsKubeconfigProxy(t *testing.T) {
+	clusterService := &clusterService{}
+	clusterService.lookupIPFunc = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("172.16.10.30")}, nil
+	}
+	clusterService.registerClusterFunc = func(clusterConfig *ClusterConfig) (bool, error) {
+		t.Errorf("拒绝proxy前不应注册集群: %#v", clusterConfig)
+		return false, errors.New("unexpected registration")
+	}
+
+	registered, err := clusterService.RegisterKubeconfigByID(
+		"proxy",
+		kubeconfigForServerWithProxy("https://private.cluster.internal:6443", "http://127.0.0.1:8080"),
+	)
+	if err == nil || !strings.Contains(err.Error(), "proxy-url") {
+		t.Fatalf("MCP注册应拒绝kubeconfig代理: config=%#v err=%v", registered, err)
+	}
+}
+
+func TestMCPOutboundGuardRejectsRedirect(t *testing.T) {
+	secondTarget, secondRequests := mockClusterAPI(t, http.StatusOK)
+	firstRequests := 0
+	firstTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		firstRequests++
+		http.Redirect(w, r, secondTarget.URL+"/version", http.StatusFound)
+	}))
+	t.Cleanup(firstTarget.Close)
+
+	clusterConfig := &ClusterConfig{
+		FileName:             "redirect",
+		ContextName:          "mock",
+		Server:               firstTarget.URL,
+		kubeConfig:           []byte(kubeconfigForServer(firstTarget.URL)),
+		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+		Source:               ClusterConfigSourceMCP,
+		approvedTarget:       approvedTargetFromURL(t, firstTarget.URL, net.ParseIP("127.0.0.1")),
+	}
+	clusterService := &clusterService{}
+
+	err := clusterService.LoadRestConfig(clusterConfig)
+	if err == nil || !strings.Contains(err.Error(), "超出已批准地址") {
+		t.Fatalf("302 redirect应被transport层拒绝: %#v err=%v", clusterConfig, err)
+	}
+	if firstRequests != 1 || *secondRequests != 0 {
+		t.Fatalf("redirect不得访问新目标: first=%d second=%d", firstRequests, *secondRequests)
+	}
+	if clusterConfig.ClusterConnectStatus != constants.ClusterConnectStatusFailed {
+		t.Fatalf("redirect失败状态不正确: %#v", clusterConfig)
+	}
+}
+
+func TestMCPOutboundGuardPinsResolvedIPWithoutSecondDNSLookup(t *testing.T) {
+	target, _ := mockClusterAPI(t, http.StatusOK)
+	parsedTarget, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatalf("解析测试目标失败: %v", err)
+	}
+	server := "https://pinned.cluster.invalid:" + parsedTarget.Port()
+	dnsLookups := 0
+	clusterService := &clusterService{}
+	clusterService.lookupIPFunc = func(ctx context.Context, host string) ([]net.IP, error) {
+		dnsLookups++
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
+	clusterConfig := &ClusterConfig{
+		FileName:             "pinned",
+		ContextName:          "mock",
+		Server:               server,
+		kubeConfig:           []byte(kubeconfigForServer(server)),
+		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+		Source:               ClusterConfigSourceMCP,
+		approvedTarget: &approvedClusterTarget{
+			Host: "pinned.cluster.invalid",
+			Port: parsedTarget.Port(),
+			IP:   net.ParseIP("127.0.0.1"),
+		},
+	}
+
+	if err := clusterService.LoadRestConfig(clusterConfig); err != nil {
+		t.Fatalf("固定IP拨号应成功: %v", err)
+	}
+	if clusterConfig.ServerVersion == "" {
+		t.Fatal("固定IP连接应获取集群版本")
+	}
+	if dnsLookups != 0 {
+		t.Fatalf("实际拨号不得再次解析DNS，实际 %d 次", dnsLookups)
+	}
+}
+
+func TestConnectedReplacementResetsWatcherLifecycle(t *testing.T) {
+	clusterID := fmt.Sprintf("watcher-replace-%d", time.Now().UnixNano())
+	firstTarget, _ := mockClusterAPI(t, http.StatusOK)
+	secondTarget, _ := mockClusterAPI(t, http.StatusOK)
+	clusterService := &clusterService{}
+	t.Cleanup(func() { kom.Clusters().RemoveClusterById(clusterID) })
+
+	first := replaceRealKomCluster(t, clusterService, clusterID, firstTarget.URL)
+	oldWatcher := &fakeWatcher{}
+	first.SetClusterWatchStarted("pod", oldWatcher)
+	first.PodStatusAggregated = true
+	first.NodeStatusAggregated = true
+	first.PVCStatusAggregated = true
+	first.PVStatusAggregated = true
+	first.IngressStatusAggregated = true
+
+	second := replaceRealKomCluster(t, clusterService, clusterID, secondTarget.URL)
+	if first != second || second.ClusterConnectStatus != constants.ClusterConnectStatusConnected {
+		t.Fatalf("成功替换后状态不正确: first=%p second=%p config=%#v", first, second, second)
+	}
+	if oldWatcher.stopCalls != 1 {
+		t.Fatalf("旧watcher应停止一次，实际 %d 次", oldWatcher.stopCalls)
+	}
+	for _, watchType := range []string{"pod", "node", "pvc", "pv", "ingress"} {
+		if second.GetClusterWatchStatus(watchType) {
+			t.Fatalf("%s watcher状态应允许重新启动", watchType)
+		}
+	}
+	if second.PodStatusAggregated || second.NodeStatusAggregated || second.PVCStatusAggregated || second.PVStatusAggregated || second.IngressStatusAggregated {
+		t.Fatalf("聚合状态应重建: %#v", second)
+	}
+
+	newWatcher := &fakeWatcher{}
+	second.SetClusterWatchStarted("pod", newWatcher)
+	if !second.GetClusterWatchStatus("pod") || newWatcher.stopCalls != 0 {
+		t.Fatalf("替换成功后应可重新启动watcher: state=%t stopCalls=%d", second.GetClusterWatchStatus("pod"), newWatcher.stopCalls)
+	}
+}
+
+func TestScanAndMCPRegistrationShareClusterListLock(t *testing.T) {
+	clusterService := &clusterService{}
+	clusterService.lookupIPFunc = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("172.16.30.10")}, nil
+	}
+	dbCluster := &ClusterConfig{FileName: "db", ContextName: "mock", Server: "https://db.invalid", Source: ClusterConfigSourceDB, ClusterConnectStatus: constants.ClusterConnectStatusConnected}
+	clusterService.clusterConfigs = []*ClusterConfig{dbCluster}
+	registrationStarted := make(chan struct{})
+	clusterService.registerClusterFunc = func(clusterConfig *ClusterConfig) (bool, error) {
+		close(registrationStarted)
+		time.Sleep(30 * time.Millisecond)
+		clusterConfig.ClusterConnectStatus = constants.ClusterConnectStatusConnected
+		clusterConfig.Err = ""
+		return true, nil
+	}
+	registerDone := make(chan error, 1)
+	go func() {
+		_, err := clusterService.RegisterKubeconfigByID("registered", kubeconfigForServer("https://private.cluster.internal:6443"))
+		registerDone <- err
+	}()
+	<-registrationStarted
+	scanDone := make(chan struct{})
+	go func() {
+		clusterService.scanClustersInDB(nil)
+		close(scanDone)
+	}()
+
+	if err := <-registerDone; err != nil {
+		t.Fatalf("并发注册失败: %v", err)
+	}
+	<-scanDone
+	clusters := clusterService.AllClusters()
+	if len(clusters) != 1 || clusters[0].Source != ClusterConfigSourceMCP {
+		t.Fatalf("扫描不得丢弃并发新增MCP配置: %#v", clusters)
+	}
+	if clusters[0].ClusterConnectStatus != constants.ClusterConnectStatusConnected {
+		t.Fatalf("并发MCP注册结果不正确: %#v", clusters[0])
+	}
+	if dbCluster.ClusterConnectStatus != constants.ClusterConnectStatusDisconnected {
+		t.Fatalf("并发扫描应断开缺失DB配置: %#v", dbCluster)
+	}
+}
+
+func TestSameIDOverlappingRegistrationsSerializeSafely(t *testing.T) {
+	clusterService := &clusterService{}
+	clusterService.lookupIPFunc = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("172.16.30.20")}, nil
+	}
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	clusterService.registerClusterFunc = func(clusterConfig *ClusterConfig) (bool, error) {
+		if strings.Contains(clusterConfig.Server, "first") {
+			close(firstStarted)
+			<-releaseFirst
+			return false, errors.New("first registration failed")
+		}
+		clusterConfig.ClusterConnectStatus = constants.ClusterConnectStatusConnected
+		clusterConfig.Err = ""
+		return true, nil
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := clusterService.RegisterKubeconfigByID("shared", kubeconfigForServer("https://first.private.cluster.internal:6443"))
+		firstDone <- err
+	}()
+	<-firstStarted
+	secondDone := make(chan error, 1)
+	go func() {
+		_, err := clusterService.RegisterKubeconfigByID("shared", kubeconfigForServer("https://second.private.cluster.internal:6443"))
+		secondDone <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	close(releaseFirst)
+
+	if firstErr := <-firstDone; firstErr == nil {
+		t.Fatal("第一次注册应按测试失败")
+	}
+	if secondErr := <-secondDone; secondErr != nil {
+		t.Fatalf("第二次注册应成功: %v", secondErr)
+	}
+	managed := clusterService.GetClusterByID("shared/mock")
+	if managed == nil || managed.Server != "https://second.private.cluster.internal:6443" || managed.ClusterConnectStatus != constants.ClusterConnectStatusConnected {
+		t.Fatalf("同ID替换最终状态应指向第二次成功注册: %#v", managed)
+	}
+	if len(clusterService.AllClusters()) != 1 {
+		t.Fatalf("同ID替换不得产生重复配置: %#v", clusterService.AllClusters())
+	}
+}
+
+func TestStaleRegistrationFailureKeepsCurrentClient(t *testing.T) {
+	target, _ := mockClusterAPI(t, http.StatusOK)
+	clusterService := &clusterService{}
+	clusterConfig := &ClusterConfig{
+		FileName:             "stale",
+		ContextName:          "mock",
+		Server:               target.URL,
+		kubeConfig:           []byte(kubeconfigForServer(target.URL)),
+		ClusterConnectStatus: constants.ClusterConnectStatusConnected,
+		ServerVersion:        "v1.31.0",
+		Source:               ClusterConfigSourceMCP,
+		approvedTarget:       approvedTargetFromURL(t, target.URL, net.ParseIP("127.0.0.1")),
+	}
+	clusterID := clusterConfig.GetClusterID()
+	if err := clusterService.LoadRestConfig(clusterConfig); err != nil {
+		t.Fatalf("准备当前REST配置失败: %v", err)
+	}
+	if _, err := kom.Clusters().RegisterByConfigWithID(clusterConfig.GetRestConfig(), clusterID, kom.RegisterDisableCRDWatch()); err != nil {
+		t.Fatalf("准备当前kom客户端失败: %v", err)
+	}
+	t.Cleanup(func() { kom.Clusters().RemoveClusterById(clusterID) })
+
+	clusterService.clusterMu.Lock()
+	currentToken := clusterService.registrationSequence.Add(1)
+	clusterConfig.registrationToken = currentToken
+	clusterService.clusterMu.Unlock()
+	if clusterService.markRegistrationFailed(clusterConfig, currentToken-1, errors.New("stale failure")) {
+		t.Fatal("过期失败请求应被忽略")
+	}
+	if kom.Clusters().GetClusterById(clusterID) == nil || clusterConfig.ClusterConnectStatus != constants.ClusterConnectStatusConnected {
+		t.Fatalf("过期失败不得移除当前client或改写状态: config=%#v", clusterConfig)
+	}
+	if !clusterService.markRegistrationFailed(clusterConfig, currentToken, errors.New("current failure")) {
+		t.Fatal("当前token失败应执行回滚")
+	}
+	if kom.Clusters().GetClusterById(clusterID) != nil || clusterConfig.ClusterConnectStatus != constants.ClusterConnectStatusFailed {
+		t.Fatalf("当前失败应同步回滚: config=%#v", clusterConfig)
 	}
 }
 

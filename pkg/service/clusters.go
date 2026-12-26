@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/duke-git/lancet/v2/slice"
@@ -37,6 +39,9 @@ type clusterService struct {
 	callbackRegisterFunc  func(cluster *ClusterConfig) func() // 用来注册回调参数的回调方法
 	registerClusterFunc   func(cluster *ClusterConfig) (bool, error)
 	lookupIPFunc          func(ctx context.Context, host string) ([]net.IP, error)
+	clusterMu             sync.Mutex
+	replaceLocks          sync.Map
+	registrationSequence  atomic.Uint64
 }
 
 func newClusterService() *clusterService {
@@ -77,6 +82,8 @@ type ClusterConfig struct {
 	watchStatus             sync.Map                       // watch 类型为key，比如pod,deploy,node,pvc,sc
 	restConfig              *rest.Config                   // 直连rest.Config
 	kubeConfig              []byte                         // 集群配置.kubeconfig原始文件内容
+	approvedTarget          *approvedClusterTarget         // MCP注册后固定用于拨号和请求校验的目标
+	registrationToken       uint64                         // 当前替换请求的版本标记
 	Source                  ClusterConfigSource            `json:"source,omitempty"`                 // 配置文件来源
 	K8sGPTProblemsCount     int                            `json:"k8s_gpt_problems_count,omitempty"` // k8sGPT 扫描结果
 	K8sGPTProblemsResult    *analysis.ResultWithStatus     `json:"k8s_gpt_problems,omitempty"`       // k8sGPT 扫描结果
@@ -108,6 +115,17 @@ type clusterWatchStatus struct {
 	Watcher     watch.Interface `json:"-"`
 }
 
+type approvedClusterTarget struct {
+	Host string
+	Port string
+	IP   net.IP
+}
+
+type destinationGuardRoundTripper struct {
+	base  http.RoundTripper
+	guard *approvedClusterTarget
+}
+
 // HeartbeatRecord 心跳结果记录条目
 // 中文说明：index 为在当前窗口中的位置（1..N），success 表示本次心跳是否成功，time 为发生时间（本地时区）
 type HeartbeatRecord struct {
@@ -134,6 +152,22 @@ func (c *ClusterConfig) GetClusterWatchStatus(watchType string) bool {
 		}
 	}
 	return false
+}
+
+func (c *ClusterConfig) resetWatchLifecycle() {
+	c.watchStatus.Range(func(key, value interface{}) bool {
+		if watchState, ok := value.(*clusterWatchStatus); ok && watchState.Watcher != nil {
+			watchState.Watcher.Stop()
+			klog.V(6).Infof("%s 停止 Watch  %s", c.ClusterName, watchState.WatchType)
+		}
+		c.watchStatus.Delete(key)
+		return true
+	})
+	c.NodeStatusAggregated = false
+	c.PodStatusAggregated = false
+	c.PVCStatusAggregated = false
+	c.PVStatusAggregated = false
+	c.IngressStatusAggregated = false
 }
 func (c *ClusterConfig) GetKubeconfig() string {
 	return string(c.kubeConfig)
@@ -166,6 +200,12 @@ func (c *clusterService) ClusterID(clusterConfig *ClusterConfig) string {
 
 // GetClusterByID 获取ClusterConfig
 func (c *clusterService) GetClusterByID(id string) *ClusterConfig {
+	c.clusterMu.Lock()
+	defer c.clusterMu.Unlock()
+	return c.getClusterByIDNoLock(id)
+}
+
+func (c *clusterService) getClusterByIDNoLock(id string) *ClusterConfig {
 	if id == "" {
 		return nil
 	}
@@ -180,7 +220,7 @@ func (c *clusterService) GetClusterByID(id string) *ClusterConfig {
 	}
 
 	//增加MD5解析，如果ID混用为MD5，也能正常解析
-	real_id, err := c.ResolveClusterID(id)
+	real_id, err := c.resolveClusterIDNoLock(id)
 	if err == nil {
 		//报错说明不是md5格式的ID
 		//不报错，那就说明是MD5值的id，需要转换回原ID
@@ -206,6 +246,12 @@ func (c *clusterService) GetClusterByID(id string) *ClusterConfig {
 
 // ResolveClusterID 中文函数注释：将集群标识解析为真实的集群ID。
 func (c *clusterService) ResolveClusterID(clusterIdMd5 string) (string, error) {
+	c.clusterMu.Lock()
+	defer c.clusterMu.Unlock()
+	return c.resolveClusterIDNoLock(clusterIdMd5)
+}
+
+func (c *clusterService) resolveClusterIDNoLock(clusterIdMd5 string) (string, error) {
 	if clusterIdMd5 == "" {
 		return "", fmt.Errorf("集群标识不能为空")
 	}
@@ -379,9 +425,15 @@ func (c *clusterService) Connect(clusterID string) {
 // 中文函数注释：幂等清理指定集群的连接状态与资源；当 stopReconnect 为 true 时，连同自动重连循环一并停止，
 // 为 false 时仅做资源清理以便在自动重连循环内使用，避免自我取消导致循环中断。
 func (c *clusterService) disconnectWithOption(clusterID string, stopReconnect bool) {
+	c.clusterMu.Lock()
+	defer c.clusterMu.Unlock()
+	c.disconnectWithOptionNoLock(clusterID, stopReconnect)
+}
+
+func (c *clusterService) disconnectWithOptionNoLock(clusterID string, stopReconnect bool) {
 	klog.V(6).Infof("Disconnect 开始清理集群 %s 原始信息（停止自动重连：%t）", clusterID, stopReconnect)
 
-	cc := c.GetClusterByID(clusterID)
+	cc := c.getClusterByIDNoLock(clusterID)
 	if cc == nil {
 		return
 	}
@@ -400,15 +452,7 @@ func (c *clusterService) disconnectWithOption(clusterID string, stopReconnect bo
 	cc.restConfig = nil
 	cc.Err = ""
 	cc.ClusterConnectStatus = constants.ClusterConnectStatusDisconnected
-	cc.watchStatus.Range(func(key, value interface{}) bool {
-		if v, ok := value.(*clusterWatchStatus); ok {
-			if v.Watcher != nil {
-				v.Watcher.Stop()
-				klog.V(6).Infof("%s 停止 Watch  %s", cc.ClusterName, v.WatchType)
-			}
-		}
-		return true
-	})
+	cc.resetWatchLifecycle()
 	// 从kom解除
 	kom.Clusters().RemoveClusterById(clusterID)
 	klog.V(6).Infof("Disconnect 完成清理集群 %s", clusterID)
@@ -432,7 +476,11 @@ func (c *clusterService) Scan() {
 
 // AllClusters 获取所有集群
 func (c *clusterService) AllClusters() []*ClusterConfig {
-	return c.clusterConfigs
+	c.clusterMu.Lock()
+	defer c.clusterMu.Unlock()
+	clusters := make([]*ClusterConfig, len(c.clusterConfigs))
+	copy(clusters, c.clusterConfigs)
+	return clusters
 }
 
 // ConnectedClusters 获取已连接的集群
@@ -457,7 +505,10 @@ func (c *clusterService) FirstClusterID() string {
 // RegisterClustersByPath 根据kubeconfig地址注册集群
 func (c *clusterService) RegisterClustersByPath(filePath string) {
 	// 如果c.clusterConfigs为空，则返回
-	if len(c.clusterConfigs) == 0 {
+	c.clusterMu.Lock()
+	empty := len(c.clusterConfigs) == 0
+	c.clusterMu.Unlock()
+	if empty {
 		klog.V(6).Infof("clusterConfigs为空，不进行注册")
 		return
 	}
@@ -555,6 +606,12 @@ func (c *clusterService) ScanClustersInDB() {
 }
 
 func (c *clusterService) scanClustersInDB(list []*models.KubeConfig) {
+	c.clusterMu.Lock()
+	defer c.clusterMu.Unlock()
+	c.scanClustersInDBNoLock(list)
+}
+
+func (c *clusterService) scanClustersInDBNoLock(list []*models.KubeConfig) {
 	remaining := make([]*ClusterConfig, 0, len(c.clusterConfigs))
 	for _, cc := range c.clusterConfigs {
 		if cc.Source == ClusterConfigSourceDB || cc.Source == ClusterConfigSourceAWS {
@@ -570,7 +627,7 @@ func (c *clusterService) scanClustersInDB(list []*models.KubeConfig) {
 				// 从list中删除
 				// 删除前先断开连接，避免watcher泄露
 				clusterID := cc.GetClusterID()
-				c.Disconnect(clusterID)
+				c.disconnectWithOptionNoLock(clusterID, true)
 				continue
 			}
 		}
@@ -639,7 +696,7 @@ func (c *clusterService) scanClustersInDB(list []*models.KubeConfig) {
 						clusterConfig.FileName = string(ClusterConfigSourceAWS)
 					}
 					clusterConfig.Server = cluster.Server
-					if _, err := c.AddToClusterList(clusterConfig); err != nil {
+					if _, err := c.addToClusterListNoLock(clusterConfig); err != nil {
 						klog.V(4).Infof("添加数据库集群 [%s] 失败: %v", clusterConfig.GetClusterID(), err)
 					}
 				}
@@ -651,8 +708,14 @@ func (c *clusterService) scanClustersInDB(list []*models.KubeConfig) {
 }
 
 func (c *clusterService) AddToClusterList(clusterConfig *ClusterConfig) (*ClusterConfig, error) {
+	c.clusterMu.Lock()
+	defer c.clusterMu.Unlock()
+	return c.addToClusterListNoLock(clusterConfig)
+}
+
+func (c *clusterService) addToClusterListNoLock(clusterConfig *ClusterConfig) (*ClusterConfig, error) {
 	// 判断是否已经存在
-	if existing := c.GetClusterByID(clusterConfig.GetClusterID()); existing != nil {
+	if existing := c.getClusterByIDNoLock(clusterConfig.GetClusterID()); existing != nil {
 		if existing.Source != clusterConfig.Source {
 			return existing, fmt.Errorf("集群标识冲突: %s 已被来源 %s 使用", existing.GetClusterID(), existing.Source)
 		}
@@ -674,27 +737,27 @@ func (c *clusterService) AddToClusterList(clusterConfig *ClusterConfig) (*Cluste
 	return clusterConfig, nil
 }
 
-func (c *clusterService) validateKubeconfigServer(server string) error {
+func (c *clusterService) validateKubeconfigServer(server string) (*approvedClusterTarget, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	parsed, err := url.Parse(server)
 	if err != nil {
-		return fmt.Errorf("集群地址无效: %w", err)
+		return nil, fmt.Errorf("集群地址无效: %w", err)
 	}
 	if parsed.Scheme != "https" {
-		return fmt.Errorf("集群地址必须使用https scheme")
+		return nil, fmt.Errorf("集群地址必须使用https scheme")
 	}
 	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return fmt.Errorf("集群地址不能包含用户凭证、查询参数或fragment")
+		return nil, fmt.Errorf("集群地址不能包含用户凭证、查询参数或fragment")
 	}
 
 	host := parsed.Hostname()
 	if host == "" || strings.ContainsAny(host, " \t\r\n") {
-		return fmt.Errorf("集群地址主机不能为空或包含空白字符")
+		return nil, fmt.Errorf("集群地址主机不能为空或包含空白字符")
 	}
 	if _, err := netip.ParseAddr(host); err == nil && strings.Contains(host, "%") {
-		return fmt.Errorf("集群地址不能使用zone标识")
+		return nil, fmt.Errorf("集群地址不能使用zone标识")
 	}
 
 	port := parsed.Port()
@@ -703,14 +766,14 @@ func (c *clusterService) validateKubeconfigServer(server string) error {
 	}
 	portNumber, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || portNumber == 0 {
-		return fmt.Errorf("集群地址端口无效")
+		return nil, fmt.Errorf("集群地址端口无效")
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
 		if !isAllowedClusterIP(ip) {
-			return fmt.Errorf("不允许访问集群地址 %s", host)
+			return nil, fmt.Errorf("不允许访问集群地址 %s", host)
 		}
-		return nil
+		return &approvedClusterTarget{Host: strings.ToLower(host), Port: port, IP: net.IP(ip)}, nil
 	}
 
 	var resolvedIPs []net.IP
@@ -725,17 +788,70 @@ func (c *clusterService) validateKubeconfigServer(server string) error {
 		err = lookupErr
 	}
 	if err != nil {
-		return fmt.Errorf("解析集群地址 %s 失败: %w", host, err)
+		return nil, fmt.Errorf("解析集群地址 %s 失败: %w", host, err)
 	}
 	if len(resolvedIPs) == 0 {
-		return fmt.Errorf("解析集群地址 %s 没有可用IP", host)
+		return nil, fmt.Errorf("解析集群地址 %s 没有可用IP", host)
 	}
 	for _, ip := range resolvedIPs {
 		if !isAllowedClusterIP(ip) {
-			return fmt.Errorf("集群地址 %s 解析到不允许的IP %s", host, ip)
+			return nil, fmt.Errorf("集群地址 %s 解析到不允许的IP %s", host, ip)
 		}
 	}
+	return &approvedClusterTarget{Host: strings.ToLower(host), Port: port, IP: net.IP(resolvedIPs[0])}, nil
+}
+
+func (target *approvedClusterTarget) validateRequestURL(url *url.URL) error {
+	if url == nil || url.Scheme != "https" {
+		return fmt.Errorf("集群请求必须使用https")
+	}
+	if !strings.EqualFold(url.Hostname(), target.Host) || normalizePort(url.Port(), url.Scheme) != target.Port {
+		return fmt.Errorf("集群请求目标 %s 超出已批准地址", url.Host)
+	}
 	return nil
+}
+
+func (target *approvedClusterTarget) dialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if network != "tcp" {
+		return nil, fmt.Errorf("集群连接仅支持tcp")
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("集群连接地址无效: %w", err)
+	}
+	if !strings.EqualFold(host, target.Host) || normalizePort(port, "https") != target.Port {
+		return nil, fmt.Errorf("集群拨号目标 %s 超出已批准地址", address)
+	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	return dialer.DialContext(ctx, network, net.JoinHostPort(target.IP.String(), port))
+}
+
+func normalizePort(port, scheme string) string {
+	if port == "" && scheme == "https" {
+		return "443"
+	}
+	return port
+}
+
+func applyOutboundGuard(restConfig *rest.Config, target *approvedClusterTarget) {
+	if restConfig == nil || target == nil {
+		return
+	}
+	restConfig.Dial = target.dialContext
+	innerTransport := restConfig.WrapTransport
+	restConfig.WrapTransport = func(base http.RoundTripper) http.RoundTripper {
+		if innerTransport != nil {
+			base = innerTransport(base)
+		}
+		return &destinationGuardRoundTripper{base: base, guard: target}
+	}
+}
+
+func (transport *destinationGuardRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	if err := transport.guard.validateRequestURL(request.URL); err != nil {
+		return nil, err
+	}
+	return transport.base.RoundTrip(request)
 }
 
 func isAllowedClusterIP(ip net.IP) bool {
@@ -790,8 +906,12 @@ func (c *clusterService) RegisterKubeconfigByID(clusterID, kubeconfigContent str
 	if !ok || cluster == nil {
 		return nil, fmt.Errorf("kubeconfig当前context缺少集群配置: %s", context.Cluster)
 	}
-	if err := c.validateKubeconfigServer(cluster.Server); err != nil {
+	target, err := c.validateKubeconfigServer(cluster.Server)
+	if err != nil {
 		return nil, err
+	}
+	if cluster.ProxyURL != "" {
+		return nil, fmt.Errorf("MCP注册不支持kubeconfig proxy-url")
 	}
 
 	clusterConfig := &ClusterConfig{
@@ -804,6 +924,7 @@ func (c *clusterService) RegisterKubeconfigByID(clusterID, kubeconfigContent str
 		Server:               cluster.Server,
 		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
 		Source:               ClusterConfigSourceMCP,
+		approvedTarget:       target,
 	}
 	return c.replaceManagedCluster(clusterConfig)
 }
@@ -812,8 +933,16 @@ func (c *clusterService) replaceManagedCluster(clusterConfig *ClusterConfig) (*C
 	if clusterConfig == nil {
 		return nil, fmt.Errorf("集群配置为空")
 	}
+	replaceLock := c.replacementMutex(clusterConfig.GetClusterID())
+	replaceLock.Lock()
+	defer replaceLock.Unlock()
+
 	clusterID := clusterConfig.GetClusterID()
-	if existing := c.GetClusterByID(clusterID); existing != nil && existing.Source != clusterConfig.Source {
+	c.clusterMu.Lock()
+	existing := c.getClusterByIDNoLock(clusterID)
+	conflict := existing != nil && existing.Source != clusterConfig.Source
+	c.clusterMu.Unlock()
+	if conflict {
 		return nil, fmt.Errorf("集群标识冲突: %s 已被来源 %s 使用", clusterID, existing.Source)
 	}
 	c.disconnectWithOption(clusterID, true)
@@ -822,15 +951,39 @@ func (c *clusterService) replaceManagedCluster(clusterConfig *ClusterConfig) (*C
 	if err != nil {
 		return nil, fmt.Errorf("注册集群失败: %w", err)
 	}
+	requestToken := c.registrationSequence.Add(1)
+	c.clusterMu.Lock()
+	managedConfig.registrationToken = requestToken
+	c.clusterMu.Unlock()
+
 	if _, err := c.registerManagedCluster(managedConfig); err != nil {
-		kom.Clusters().RemoveClusterById(clusterID)
-		managedConfig.restConfig = nil
-		managedConfig.ServerVersion = ""
-		managedConfig.ClusterConnectStatus = constants.ClusterConnectStatusFailed
-		managedConfig.Err = err.Error()
+		c.markRegistrationFailed(managedConfig, requestToken, err)
 		return managedConfig, err
 	}
 	return managedConfig, nil
+}
+
+func (c *clusterService) replacementMutex(clusterID string) *sync.Mutex {
+	value, _ := c.replaceLocks.LoadOrStore(clusterID, &sync.Mutex{})
+	return value.(*sync.Mutex)
+}
+
+func (c *clusterService) markRegistrationFailed(managedConfig *ClusterConfig, requestToken uint64, registrationErr error) bool {
+	c.clusterMu.Lock()
+	stale := managedConfig.registrationToken != requestToken
+	if !stale {
+		managedConfig.restConfig = nil
+		managedConfig.ServerVersion = ""
+		managedConfig.ClusterConnectStatus = constants.ClusterConnectStatusFailed
+		managedConfig.Err = registrationErr.Error()
+	}
+	c.clusterMu.Unlock()
+	if stale {
+		klog.V(4).Infof("集群 %s 过期注册失败被忽略，保留当前注册结果", managedConfig.GetClusterID())
+		return false
+	}
+	kom.Clusters().RemoveClusterById(managedConfig.GetClusterID())
+	return true
 }
 
 func (c *clusterService) registerManagedCluster(clusterConfig *ClusterConfig) (bool, error) {
@@ -847,7 +1000,9 @@ func (c *clusterService) UnregisterByRootID(clusterID string) bool {
 		return true
 	}
 	found := false
-	for _, clusterConfig := range c.clusterConfigs {
+	configs := make([]*ClusterConfig, len(c.clusterConfigs))
+	copy(configs, c.clusterConfigs)
+	for _, clusterConfig := range configs {
 		if clusterConfig == nil || clusterConfig.FileName != clusterID {
 			continue
 		}
@@ -909,12 +1064,20 @@ func (c *clusterService) RegisterClustersInDir(path string) {
 	}
 
 	// 注册
-	for _, clusterConfig := range c.clusterConfigs {
+	c.clusterMu.Lock()
+	registerConfigs := make([]*ClusterConfig, len(c.clusterConfigs))
+	copy(registerConfigs, c.clusterConfigs)
+	c.clusterMu.Unlock()
+	for _, clusterConfig := range registerConfigs {
 		// 改为只注册CurrentContext的这个
 		_, _ = c.RegisterCluster(clusterConfig)
 	}
 	// 打印serverVersion
-	for _, clusterConfig := range c.clusterConfigs {
+	c.clusterMu.Lock()
+	logConfigs := make([]*ClusterConfig, len(c.clusterConfigs))
+	copy(logConfigs, c.clusterConfigs)
+	c.clusterMu.Unlock()
+	for _, clusterConfig := range logConfigs {
 		klog.V(6).Infof("ServerVersion: %s/%s: %s[%s] using user: %s", clusterConfig.FileName, clusterConfig.ContextName, clusterConfig.ServerVersion, clusterConfig.Server, clusterConfig.UserName)
 	}
 }
@@ -1036,6 +1199,17 @@ func (c *clusterService) LoadRestConfig(config *ClusterConfig) error {
 
 	}
 	config.restConfig = restConfig
+
+	if config.Source == ClusterConfigSourceMCP {
+		if restConfig.Proxy != nil {
+			config.restConfig = nil
+			err := fmt.Errorf("MCP注册不支持kubeconfig proxy-url")
+			config.Err = err.Error()
+			config.ClusterConnectStatus = constants.ClusterConnectStatusFailed
+			return err
+		}
+		applyOutboundGuard(config.restConfig, config.approvedTarget)
+	}
 
 	if config.IsAWSEKS {
 		theaws := kom.Clusters().GetClusterById(config.ClusterID)
@@ -1272,12 +1446,14 @@ func (c *clusterService) UpdateClusterConfig(dbID uint, proxyURL string, timeout
 
 	// 查找对应的集群配置
 	var targetCluster *ClusterConfig
+	c.clusterMu.Lock()
 	for _, cluster := range c.clusterConfigs {
 		if cluster.DBID == dbID {
 			targetCluster = cluster
 			break
 		}
 	}
+	c.clusterMu.Unlock()
 
 	if targetCluster == nil {
 		klog.V(4).Infof("未找到数据库ID为 %d 的集群配置", dbID)

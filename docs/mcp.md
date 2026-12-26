@@ -36,7 +36,7 @@ MCP开放访问链接将MCP权限绑定到创建用户的权限上。也就是�
 
 #### 集群注册与模板保存权限
 `register_k8s_cluster`、`unregister_k8s_cluster` 与平台后台的集群管理接口保持同一权限边界，仅平台管理员可调用。匿名或普通用户会话调用会被拒绝。`register_k8s_cluster` 的 `kubeconfig_content` 会触发对 `server` 地址的连接和发现请求，请仅交给可信的平台管理员使用。
-`register_k8s_cluster` 仅接受 HTTPS `server` 地址；域名会先解析并校验全部目标 IP，拒绝回环、未指定、链路本地、组播和广播地址，同时保留 RFC1918 与 IPv6 ULA 私有集群。
+`register_k8s_cluster` 仅接受 HTTPS `server` 地址，拒绝 kubeconfig `proxy-url`；域名解析后会校验全部目标 IP，并把一个已批准 IP 绑定到 REST 拨号。HTTP transport 会拒绝 redirect 到其他目标，回环、未指定、链路本地、组播和广播地址被拒绝，同时保留 RFC1918 与 IPv6 ULA 私有集群。该约束保留原始主机名用于 TLS，并同样应用于重连和后续新建连接。
 `save_k8s_yaml_template` 必须携带有效的 `mcpKey` 或 `Authorization: Bearer <token>`；模板会记录实际创建人，匿名调用不会写库。
 
 #### MCP 路径密钥升级
