@@ -60,6 +60,11 @@ func (l *McpLifecycle) Uninstall(ctx plugins.UninstallContext) error {
 
 func (l *McpLifecycle) Start(ctx plugins.BaseContext) error {
 
+	if err := models.InitDB(); err != nil {
+		klog.Errorf("启动MCP插件数据库迁移失败: %v", err)
+		return err
+	}
+
 	startCtx, cancel := context.WithCancel(context.Background())
 	l.cancelStart = cancel
 

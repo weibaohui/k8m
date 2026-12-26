@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"errors"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -55,10 +54,17 @@ func (mc *KeyController) Create(c *response.Context) {
 		return
 	}
 
+	// 生成高熵 MCP 密钥。短路径凭证已不再新签发。
+	newMcpKey, err := utils.GenerateSecureToken()
+	if err != nil {
+		amis.WriteJsonError(c, err)
+		return
+	}
+
 	// 生成MCP密钥
 	mcpKey := &models.McpKey{
 		Username:    username,
-		McpKey:      utils.RandNLengthString(8),
+		McpKey:      newMcpKey,
 		Jwt:         token,
 		Description: req.Description,
 		LastUsedAt:  time.Now(),
@@ -104,20 +110,12 @@ func (mc *KeyController) List(c *response.Context) {
 // @Router /mgm/user/profile/mcp_keys/delete/{id} [post]
 func (mc *KeyController) Delete(c *response.Context) {
 	id := c.Param("id")
-	params := dao.BuildParams(c)
+	username := c.GetString(constants.JwtUserName)
 
 	mcpKey := &models.McpKey{}
 
-	// 先取出待删密钥：密钥凭证即会话 token，删除记录后必须撤销对应会话才能立即失效。
-	existing, err := mcpKey.GetOne(params, func(db *gorm.DB) *gorm.DB {
-		return db.Where("id = ?", id)
-	})
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		amis.WriteJsonError(c, err)
-		return
-	}
-
-	err = mcpKey.Delete(params, id)
+	// 删除前绑定归属：密钥凭证即会话 token，越权删除会强制撤销受害者会话。
+	existing, err := mcpKey.DeleteOwnedWithDB(dao.DB(), id, username)
 	if err != nil {
 		amis.WriteJsonError(c, err)
 		return

@@ -14,6 +14,7 @@ import (
 
 type pvService struct {
 	CountList []*pvCount
+	lifecycle lifecycleGenerationGuard
 	lock      sync.RWMutex
 }
 
@@ -24,12 +25,36 @@ type pvCount struct {
 	Count       int    // 数量
 }
 
+func (p *pvService) ResetLifecycleData(selectedCluster string) {
+	p.ResetLifecycleDataGeneration(selectedCluster, 0)
+}
+
+func (p *pvService) ResetLifecycleDataGeneration(selectedCluster string, generation uint64) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	p.lifecycle.set(selectedCluster, generation)
+	p.CountList = slice.Filter(p.CountList, func(index int, item *pvCount) bool {
+		return item.ClusterName != selectedCluster
+	})
+}
+
 // IncreasePVCount 增加pvc统计数据
 func (p *pvService) IncreasePVCount(selectedCluster string, pv *corev1.PersistentVolume) {
+	p.increasePVCountGeneration(selectedCluster, pv, 0)
+}
+
+func (p *pvService) IncreasePVCountGeneration(selectedCluster string, pv *corev1.PersistentVolume, generation uint64) {
+	p.increasePVCountGeneration(selectedCluster, pv, generation)
+}
+
+func (p *pvService) increasePVCountGeneration(selectedCluster string, pv *corev1.PersistentVolume, generation uint64) {
 	// 从CountList中看是否有该集群、该storageClassName的项，有则加1，无则创建为1
 	// 为避免并发操作统计错误，加一个锁
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	if !p.lifecycle.allow(selectedCluster, generation) {
+		return
+	}
 
 	h := slice.Filter(p.CountList, func(index int, item *pvCount) bool {
 		return item.ClusterName == selectedCluster && item.Name == pv.Spec.StorageClassName
@@ -52,10 +77,21 @@ func (p *pvService) IncreasePVCount(selectedCluster string, pv *corev1.Persisten
 
 // ReducePVCount 减少pv统计数据
 func (p *pvService) ReducePVCount(selectedCluster string, pv *corev1.PersistentVolume) {
+	p.reducePVCountGeneration(selectedCluster, pv, 0)
+}
+
+func (p *pvService) ReducePVCountGeneration(selectedCluster string, pv *corev1.PersistentVolume, generation uint64) {
+	p.reducePVCountGeneration(selectedCluster, pv, generation)
+}
+
+func (p *pvService) reducePVCountGeneration(selectedCluster string, pv *corev1.PersistentVolume, generation uint64) {
 	// 从CountList中看是否有该集群、该storageClassName的项，有则减1，无则不操作
 	// 为避免并发操作统计错误，加一个锁
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	if !p.lifecycle.allow(selectedCluster, generation) {
+		return
+	}
 	h := slice.Filter(p.CountList, func(index int, item *pvCount) bool {
 		return item.ClusterName == selectedCluster && item.Name == pv.Spec.StorageClassName
 	})
@@ -92,8 +128,7 @@ func (p *pvService) Watch() {
 		clusters := ClusterService().ConnectedClusters()
 		for _, cluster := range clusters {
 			if !cluster.GetClusterWatchStatus("pv") {
-				selectedCluster := ClusterService().ClusterID(cluster)
-				watcher := p.watchSingleCluster(selectedCluster)
+				watcher := p.watchSingleCluster(cluster)
 				cluster.SetClusterWatchStarted("pv", watcher)
 			}
 		}
@@ -105,7 +140,9 @@ func (p *pvService) Watch() {
 	klog.V(6).Infof("新增PV状态定时更新任务【@every 1m】\n")
 }
 
-func (p *pvService) watchSingleCluster(selectedCluster string) watch.Interface {
+func (p *pvService) watchSingleCluster(cluster *ClusterConfig) watch.Interface {
+	selectedCluster := ClusterService().ClusterID(cluster)
+	generation := cluster.LifecycleGeneration()
 	// watch  命名空间下 pv 的变更
 	var watcher watch.Interface
 	var pv corev1.PersistentVolume
@@ -127,13 +164,13 @@ func (p *pvService) watchSingleCluster(selectedCluster string) watch.Interface {
 			// 处理事件
 			switch event.Type {
 			case watch.Added:
-				p.IncreasePVCount(selectedCluster, &pv)
+				p.IncreasePVCountGeneration(selectedCluster, &pv, generation)
 				klog.V(6).Infof("%s 添加PV [ %s/%s ]\n", selectedCluster, pv.Namespace, pv.Name)
 			case watch.Modified:
 				// 统计数量，修改跳过
 				klog.V(6).Infof("%s 修改PV [ %s/%s ]\n", selectedCluster, pv.Namespace, pv.Name)
 			case watch.Deleted:
-				p.ReducePVCount(selectedCluster, &pv)
+				p.ReducePVCountGeneration(selectedCluster, &pv, generation)
 				klog.V(6).Infof("%s 删除PV [ %s/%s ]\n", selectedCluster, pv.Namespace, pv.Name)
 			}
 		}

@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"errors"
 	"fmt"
 	"time"
 
@@ -124,21 +123,12 @@ func (ac *Controller) List(c *response.Context) {
 // @Router /mgm/user/profile/api_keys/delete/{id} [post]
 func (ac *Controller) Delete(c *response.Context) {
 	id := c.Param("id")
-	params := dao.BuildParams(c)
+	username := c.GetString(constants.JwtUserName)
 
 	apiKey := &models.ApiKey{}
 
-	// 先取出待删密钥的值：密钥凭证本身就是会话 token，删除记录后必须撤销对应会话，
-	// 否则密钥仍可通过会话表校验继续使用（与"删除即失效"的语义不符）。
-	existing, err := apiKey.GetOne(params, func(db *gorm.DB) *gorm.DB {
-		return db.Where("id = ?", id)
-	})
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		amis.WriteJsonError(c, err)
-		return
-	}
-
-	err = apiKey.Delete(params, id)
+	// 删除前绑定归属：密钥凭证本身就是会话 token，越权删除会强制撤销受害者会话。
+	existing, err := apiKey.DeleteOwnedWithDB(dao.DB(), id, username)
 	if err != nil {
 		amis.WriteJsonError(c, err)
 		return
