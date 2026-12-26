@@ -24,6 +24,14 @@ type pvCount struct {
 	Count       int    // 数量
 }
 
+func (p *pvService) ResetLifecycleData(selectedCluster string) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	p.CountList = slice.Filter(p.CountList, func(index int, item *pvCount) bool {
+		return item.ClusterName != selectedCluster
+	})
+}
+
 // IncreasePVCount 增加pvc统计数据
 func (p *pvService) IncreasePVCount(selectedCluster string, pv *corev1.PersistentVolume) {
 	// 从CountList中看是否有该集群、该storageClassName的项，有则加1，无则创建为1

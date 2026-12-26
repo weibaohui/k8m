@@ -10,12 +10,18 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/duke-git/lancet/v2/slice"
 	"github.com/weibaohui/k8m/pkg/constants"
 	"github.com/weibaohui/k8m/pkg/models"
 	"github.com/weibaohui/kom/kom"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 )
 
@@ -31,6 +37,10 @@ func (watcher *fakeWatcher) ResultChan() <-chan watch.Event {
 	events := make(chan watch.Event)
 	close(events)
 	return events
+}
+
+func ptrTo[T any](value T) *T {
+	return &value
 }
 
 func kubeconfigForServer(server string) string {
@@ -176,7 +186,6 @@ func TestDBScanRemovesMultipleMissingDBClustersWithoutShiftingIndexes(t *testing
 	list := []*models.KubeConfig{{Server: retainedDB.Server, User: "user", Cluster: "mock", Content: ""}}
 
 	clusterService.scanClustersInDB(list)
-	t.Logf("after scan db1=%s db2=%s ids=%#v", db1.ClusterConnectStatus, db2.ClusterConnectStatus, []string{db1.GetClusterID(), db2.GetClusterID()})
 
 	if len(clusterService.clusterConfigs) != 2 || clusterService.clusterConfigs[0] != mcp || clusterService.clusterConfigs[1] != retainedDB {
 		t.Fatalf("DB扫描应按过滤结果保留配置，实际: %#v", clusterService.clusterConfigs)
@@ -456,6 +465,73 @@ func TestMCPOutboundGuardPinsResolvedIPWithoutSecondDNSLookup(t *testing.T) {
 	}
 }
 
+func TestSameIDReplacementUpdatesApprovedTarget(t *testing.T) {
+	clusterID := fmt.Sprintf("approved-%d", time.Now().UnixNano())
+	clusterService := &clusterService{}
+	clusterService.lookupIPFunc = func(ctx context.Context, host string) ([]net.IP, error) {
+		switch host {
+		case "old.cluster.internal":
+			return []net.IP{net.ParseIP("172.16.20.10")}, nil
+		case "new.cluster.internal":
+			return []net.IP{net.ParseIP("172.16.20.20")}, nil
+		default:
+			return nil, fmt.Errorf("unexpected host %s", host)
+		}
+	}
+	clusterService.registerClusterFunc = func(clusterConfig *ClusterConfig) (bool, error) {
+		clusterConfig.ClusterConnectStatus = constants.ClusterConnectStatusConnected
+		clusterConfig.Err = ""
+		return true, nil
+	}
+
+	first, err := clusterService.RegisterKubeconfigByID(clusterID, kubeconfigForServer("https://old.cluster.internal:6443"))
+	if err != nil || first.approvedTarget == nil || first.approvedTarget.Host != "old.cluster.internal" || !first.approvedTarget.IP.Equal(net.ParseIP("172.16.20.10")) {
+		t.Fatalf("首次注册目标不正确: config=%#v err=%v", first, err)
+	}
+
+	second, err := clusterService.RegisterKubeconfigByID(clusterID, kubeconfigForServer("https://new.cluster.internal:6443"))
+	if err != nil || second != first {
+		t.Fatalf("同ID不同Host替换应复用状态对象: first=%p second=%p err=%v", first, second, err)
+	}
+	if second.approvedTarget == nil || second.approvedTarget.Host != "new.cluster.internal" || !second.approvedTarget.IP.Equal(net.ParseIP("172.16.20.20")) {
+		t.Fatalf("替换后approvedTarget应指向B: %#v", second.approvedTarget)
+	}
+}
+
+func TestSameHostReplacementUpdatesDNSPinnedIP(t *testing.T) {
+	clusterID := fmt.Sprintf("dns-refresh-%d", time.Now().UnixNano())
+	clusterService := &clusterService{}
+	lookups := 0
+	clusterService.lookupIPFunc = func(ctx context.Context, host string) ([]net.IP, error) {
+		if host != "shared.cluster.internal" {
+			return nil, fmt.Errorf("unexpected host %s", host)
+		}
+		lookups++
+		if lookups == 1 {
+			return []net.IP{net.ParseIP("172.16.30.10")}, nil
+		}
+		return []net.IP{net.ParseIP("172.16.30.20")}, nil
+	}
+	clusterService.registerClusterFunc = func(clusterConfig *ClusterConfig) (bool, error) {
+		clusterConfig.ClusterConnectStatus = constants.ClusterConnectStatusConnected
+		clusterConfig.Err = ""
+		return true, nil
+	}
+
+	first, err := clusterService.RegisterKubeconfigByID(clusterID, kubeconfigForServer("https://shared.cluster.internal:6443"))
+	if err != nil || first.approvedTarget == nil || !first.approvedTarget.IP.Equal(net.ParseIP("172.16.30.10")) {
+		t.Fatalf("首次DNS固定IP不正确: config=%#v err=%v", first, err)
+	}
+
+	second, err := clusterService.RegisterKubeconfigByID(clusterID, kubeconfigForServer("https://shared.cluster.internal:6443"))
+	if err != nil || second != first {
+		t.Fatalf("同Host重注册应复用状态对象: first=%p second=%p err=%v", first, second, err)
+	}
+	if second.approvedTarget == nil || !second.approvedTarget.IP.Equal(net.ParseIP("172.16.30.20")) {
+		t.Fatalf("DNS变化后应更新固定IP: %#v", second.approvedTarget)
+	}
+}
+
 func TestConnectedReplacementResetsWatcherLifecycle(t *testing.T) {
 	clusterID := fmt.Sprintf("watcher-replace-%d", time.Now().UnixNano())
 	firstTarget, _ := mockClusterAPI(t, http.StatusOK)
@@ -492,6 +568,119 @@ func TestConnectedReplacementResetsWatcherLifecycle(t *testing.T) {
 	second.SetClusterWatchStarted("pod", newWatcher)
 	if !second.GetClusterWatchStatus("pod") || newWatcher.stopCalls != 0 {
 		t.Fatalf("替换成功后应可重新启动watcher: state=%t stopCalls=%d", second.GetClusterWatchStatus("pod"), newWatcher.stopCalls)
+	}
+}
+
+func TestReplacementResetsClusterScopedLifecycleData(t *testing.T) {
+	clusterID := fmt.Sprintf("lifecycle-%d", time.Now().UnixNano())
+	otherID := fmt.Sprintf("lifecycle-other-%d", time.Now().UnixNano())
+	pod := PodService()
+	node := NodeService()
+	pvc := PVCService()
+	pv := PVService()
+	ingress := IngressService()
+	config := &ClusterConfig{FileName: clusterID, ContextName: "mock", kubeConfig: []byte(kubeconfigForServer("https://replacement.cluster.invalid"))}
+	managedClusterID := config.GetClusterID()
+	t.Cleanup(func() {
+		pod.ResetLifecycleData(clusterID)
+		pod.ResetLifecycleData(managedClusterID)
+		pod.ResetLifecycleData(otherID)
+		node.ResetLifecycleData(clusterID)
+		node.ResetLifecycleData(managedClusterID)
+		node.ResetLifecycleData(otherID)
+		pvc.ResetLifecycleData(clusterID)
+		pvc.ResetLifecycleData(managedClusterID)
+		pvc.ResetLifecycleData(otherID)
+		pv.ResetLifecycleData(clusterID)
+		pv.ResetLifecycleData(managedClusterID)
+		pv.ResetLifecycleData(otherID)
+		ingress.ResetLifecycleData(clusterID)
+		ingress.ResetLifecycleData(managedClusterID)
+		ingress.ResetLifecycleData(otherID)
+	})
+
+	pod.lock.Lock()
+	pod.CountList = append(pod.CountList,
+		&StatusCount{ClusterName: clusterID, Namespace: "default", PodCount: 3},
+		&StatusCount{ClusterName: otherID, Namespace: "default", PodCount: 1},
+	)
+	pod.lock.Unlock()
+	pod.UpdatePodLabels(clusterID, "default", "old", map[string]string{"app": "old"})
+	pod.UpdatePodLabels(managedClusterID, "default", "old", map[string]string{"app": "old"})
+	pod.UpdatePodLabels(otherID, "default", "kept", map[string]string{"app": "kept"})
+	node.UpdateNodeLabels(clusterID, "old-node", map[string]string{"zone": "old"})
+	node.UpdateNodeLabels(managedClusterID, "old-node", map[string]string{"zone": "old"})
+	node.UpdateNodeLabels(otherID, "kept-node", map[string]string{"zone": "kept"})
+	pvc.IncreasePVCCount(clusterID, &corev1.PersistentVolumeClaim{Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: ptrTo("old")}})
+	pvc.IncreasePVCCount(otherID, &corev1.PersistentVolumeClaim{Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: ptrTo("kept")}})
+	pv.IncreasePVCount(clusterID, &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{StorageClassName: "old"}})
+	pv.IncreasePVCount(otherID, &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{StorageClassName: "kept"}})
+	ingress.IncreaseIngressCount(clusterID, &networkingv1.Ingress{Spec: networkingv1.IngressSpec{IngressClassName: ptrTo("old")}})
+	ingress.IncreaseIngressCount(otherID, &networkingv1.Ingress{Spec: networkingv1.IngressSpec{IngressClassName: ptrTo("kept")}})
+
+	config.kubeConfig = []byte(kubeconfigForServer("https://replacement.cluster.invalid"))
+	config.approvedTarget = &approvedClusterTarget{Host: "replacement.cluster.invalid", Port: "443", IP: net.ParseIP("172.16.40.10")}
+	config.resetWatchLifecycle()
+
+	pod.lock.RLock()
+	podCount := slice.CountBy(pod.CountList, func(index int, item *StatusCount) bool {
+		return item.ClusterName == managedClusterID
+	})
+	otherPodCount := slice.CountBy(pod.CountList, func(index int, item *StatusCount) bool {
+		return item.ClusterName == otherID
+	})
+	pod.lock.RUnlock()
+	if podCount != 0 || otherPodCount != 1 {
+		t.Fatalf("Pod聚合计数应只清理目标集群: target=%d other=%d", podCount, otherPodCount)
+	}
+	if len(pod.GetAllPodLabels(managedClusterID)) != 0 || len(pod.GetAllPodLabels(otherID)) != 1 {
+		t.Fatalf("Pod标签应只清理目标集群: target=%#v other=%#v", pod.GetAllPodLabels(managedClusterID), pod.GetAllPodLabels(otherID))
+	}
+	if len(node.GetAllNodeLabels(managedClusterID)) != 0 || len(node.GetAllNodeLabels(otherID)) != 1 {
+		t.Fatalf("Node标签应只清理目标集群: target=%#v other=%#v", node.GetAllNodeLabels(managedClusterID), node.GetAllNodeLabels(otherID))
+	}
+	if pvc.GetPVCCount(managedClusterID, "old") != 0 || pvc.GetPVCCount(otherID, "kept") != 1 {
+		t.Fatalf("PVC计数应只清理目标集群: target=%d other=%d", pvc.GetPVCCount(managedClusterID, "old"), pvc.GetPVCCount(otherID, "kept"))
+	}
+	if pv.GetPVCount(managedClusterID, "old") != 0 || pv.GetPVCount(otherID, "kept") != 1 {
+		t.Fatalf("PV计数应只清理目标集群: target=%d other=%d", pv.GetPVCount(managedClusterID, "old"), pv.GetPVCount(otherID, "kept"))
+	}
+	if ingress.GetIngressCount(managedClusterID, "old") != 0 || ingress.GetIngressCount(otherID, "kept") != 1 {
+		t.Fatalf("Ingress计数应只清理目标集群: target=%d other=%d", ingress.GetIngressCount(managedClusterID, "old"), ingress.GetIngressCount(otherID, "kept"))
+	}
+	if config.approvedTarget != nil {
+		t.Fatalf("断开生命周期应清除approvedTarget: %#v", config.approvedTarget)
+	}
+}
+
+func TestPodAddedAfterLifecycleResetIsCountedOnce(t *testing.T) {
+	clusterID := fmt.Sprintf("pod-reset-%d", time.Now().UnixNano())
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", ResourceVersion: "1"}, Spec: corev1.PodSpec{NodeName: "node-a"}}
+	usage := &kom.ResourceUsageResult{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("200m"), corev1.ResourceMemory: resource.MustParse("128Mi")},
+	}
+
+	podService := PodService()
+	podService.CountList = append(podService.CountList, &StatusCount{ClusterName: clusterID, Namespace: "default", PodCount: 1})
+	clusterConfig := &ClusterConfig{FileName: clusterID, ContextName: "mock"}
+	managedClusterID := clusterConfig.GetClusterID()
+	t.Cleanup(func() {
+		podService.ResetLifecycleData(managedClusterID)
+	})
+	clusterConfig.resetWatchLifecycle()
+
+	podService.increasePodCountWithUsage(managedClusterID, &pod, usage)
+	podService.lock.RLock()
+	count := 0
+	for _, item := range podService.CountList {
+		if item.ClusterName == managedClusterID && item.Namespace == "default" {
+			count = item.PodCount
+		}
+	}
+	podService.lock.RUnlock()
+	if count != 1 {
+		t.Fatalf("reset后一次Pod Added应计数一次，实际 %d", count)
 	}
 }
 
@@ -535,6 +724,116 @@ func TestScanAndMCPRegistrationShareClusterListLock(t *testing.T) {
 	}
 	if dbCluster.ClusterConnectStatus != constants.ClusterConnectStatusDisconnected {
 		t.Fatalf("并发扫描应断开缺失DB配置: %#v", dbCluster)
+	}
+}
+
+func TestScanAndRootUnregisterShareClusterListLock(t *testing.T) {
+	for attempt := 0; attempt < 20; attempt++ {
+		first := &ClusterConfig{FileName: "root", ContextName: "a", Server: "https://a.invalid", Source: ClusterConfigSourceDB, ClusterConnectStatus: constants.ClusterConnectStatusConnected}
+		second := &ClusterConfig{FileName: "root", ContextName: "b", Server: "https://b.invalid", Source: ClusterConfigSourceDB, ClusterConnectStatus: constants.ClusterConnectStatusConnected}
+		clusterService := &clusterService{clusterConfigs: []*ClusterConfig{first, second}}
+
+		scanDone := make(chan struct{})
+		unregisterDone := make(chan bool, 1)
+		go func() {
+			clusterService.scanClustersInDB(nil)
+			close(scanDone)
+		}()
+		go func() {
+			unregisterDone <- clusterService.UnregisterByRootID("root")
+		}()
+		<-scanDone
+		found := <-unregisterDone
+
+		if len(clusterService.clusterConfigs) != 0 {
+			t.Fatalf("缺失DB配置被扫描移除后不得残留: attempt=%d configs=%#v", attempt, clusterService.clusterConfigs)
+		}
+		if first.ClusterConnectStatus != constants.ClusterConnectStatusDisconnected || second.ClusterConnectStatus != constants.ClusterConnectStatusDisconnected {
+			t.Fatalf("root注销结果不一致: attempt=%d first=%s second=%s", attempt, first.ClusterConnectStatus, second.ClusterConnectStatus)
+		}
+		_ = found
+	}
+}
+
+func TestConnectFailureWaitsBeforeReplacementCommits(t *testing.T) {
+	clusterID := fmt.Sprintf("connect-replace-%d", time.Now().UnixNano())
+	clusterService := &clusterService{}
+	existing := &ClusterConfig{
+		FileName:             clusterID,
+		ContextName:          "mock",
+		Server:               "https://connect.invalid",
+		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+		Source:               ClusterConfigSourceMCP,
+	}
+	clusterService.clusterConfigs = []*ClusterConfig{existing}
+	if clusterService.GetClusterByID(existing.GetClusterID()) != existing {
+		t.Fatalf("Connect测试前置状态无效: %#v", clusterService.GetClusterByID(existing.GetClusterID()))
+	}
+	releaseConnect := make(chan struct{})
+	var registrationCalls atomic.Int32
+	clusterService.registerClusterFunc = func(clusterConfig *ClusterConfig) (bool, error) {
+		registrationCalls.Add(1)
+		if strings.Contains(clusterConfig.Server, "connect.invalid") {
+			<-releaseConnect
+			return false, errors.New("connect failed")
+		}
+		clusterConfig.ClusterConnectStatus = constants.ClusterConnectStatusConnected
+		clusterConfig.Err = ""
+		return true, nil
+	}
+
+	replaceLock := clusterService.replacementMutex(existing.GetClusterID())
+	replaceLock.Lock()
+	connectDone := make(chan struct{})
+	go func() {
+		clusterService.Connect(existing.GetClusterID())
+		close(connectDone)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if registrationCalls.Load() != 0 {
+		t.Fatalf("Connect必须等待同ID替换锁，注册调用次数: %d", registrationCalls.Load())
+	}
+	replaceLock.Unlock()
+	time.Sleep(50 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for registrationCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if registrationCalls.Load() != 1 {
+		t.Fatalf("解锁后Connect应先执行注册，注册调用次数: %d", registrationCalls.Load())
+	}
+
+	replaceDone := make(chan error, 1)
+	var replacedConfig *ClusterConfig
+	go func() {
+		incoming := &ClusterConfig{
+			FileName:             clusterID,
+			ContextName:          "mock",
+			Server:               "https://replacement.invalid",
+			kubeConfig:           []byte(kubeconfigForServer("https://replacement.invalid")),
+			ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+			Source:               ClusterConfigSourceMCP,
+			approvedTarget:       &approvedClusterTarget{Host: "replacement.invalid", Port: "443", IP: net.ParseIP("172.16.50.10")},
+		}
+		_, err := clusterService.replaceManagedCluster(incoming)
+		replacedConfig = incoming
+		replaceDone <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if registrationCalls.Load() != 1 {
+		t.Fatalf("替换必须在Connect完成前等待，注册调用次数: %d", registrationCalls.Load())
+	}
+	close(releaseConnect)
+	<-connectDone
+	if err := <-replaceDone; err != nil {
+		t.Fatalf("Connect失败后的替换应成功: %v", err)
+	}
+	managed := clusterService.GetClusterByID(replacedConfig.GetClusterID())
+	if managed == nil || managed.Server != "https://replacement.invalid" || managed.ClusterConnectStatus != constants.ClusterConnectStatusConnected {
+		t.Fatalf("最终状态应指向替换成功结果: %#v", managed)
+	}
+	if registrationCalls.Load() != 2 {
+		t.Fatalf("注册调用次数应恰好为两次，实际 %d", registrationCalls.Load())
 	}
 }
 

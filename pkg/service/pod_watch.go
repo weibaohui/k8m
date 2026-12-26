@@ -37,15 +37,21 @@ func (p *podService) getTTL() time.Duration {
 	}
 	return 1 * time.Minute
 }
+
+func (p *podService) ResetLifecycleData(selectedCluster string) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	delete(p.podLabels, selectedCluster)
+	p.CountList = slice.Filter(p.CountList, func(index int, item *StatusCount) bool {
+		return item.ClusterName != selectedCluster
+	})
+}
 func (p *podService) IncreasePodCount(selectedCluster string, pod *corev1.Pod) {
 	// 从CountList中看是否有该集群、该namespace的项，有则加1，无则创建为1
 	// 为避免并发操作统计错误，加一个锁
 	p.lock.Lock()
 	defer p.lock.Unlock()
 
-	h := slice.Filter(p.CountList, func(index int, item *StatusCount) bool {
-		return item.ClusterName == selectedCluster && item.Namespace == pod.Namespace
-	})
 	ctx := utils2.GetContextWithAdmin()
 	cacheKey := fmt.Sprintf("%s/%s/%s/%s", "PodResourceUsage", pod.Namespace, pod.Name, pod.ResourceVersion)
 	table, err := utils.GetOrSetCache(kom.Cluster(selectedCluster).ClusterCache(), cacheKey, p.getTTL(), func() (*kom.ResourceUsageResult, error) {
@@ -57,6 +63,16 @@ func (p *podService) IncreasePodCount(selectedCluster string, pod *corev1.Pod) {
 		return
 	}
 
+	p.increasePodCountWithUsage(selectedCluster, pod, table)
+}
+
+func (p *podService) increasePodCountWithUsage(selectedCluster string, pod *corev1.Pod, table *kom.ResourceUsageResult) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+
+	h := slice.Filter(p.CountList, func(index int, item *StatusCount) bool {
+		return item.ClusterName == selectedCluster && item.Namespace == pod.Namespace
+	})
 	if len(h) == 0 {
 		// 还没有该集群、该namespace的项，创建
 		sc := &StatusCount{

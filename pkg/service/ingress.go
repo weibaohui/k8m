@@ -24,6 +24,14 @@ type ingressCount struct {
 	Count       int    // 数量
 }
 
+func (p *ingressService) ResetLifecycleData(selectedCluster string) {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	p.CountList = slice.Filter(p.CountList, func(index int, item *ingressCount) bool {
+		return item.ClusterName != selectedCluster
+	})
+}
+
 // IncreaseIngressCount 增加ingress统计数据
 func (p *ingressService) IncreaseIngressCount(selectedCluster string, ingress *networkingv1.Ingress) {
 	p.lock.Lock()

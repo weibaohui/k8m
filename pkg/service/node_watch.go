@@ -26,6 +26,12 @@ type NodeLabels struct {
 	Labels      map[string]string // 标签
 }
 
+func (n *nodeService) ResetLifecycleData(selectedCluster string) {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	delete(n.nodeLabels, selectedCluster)
+}
+
 // UpdateNodeLabels 更新节点的标签
 func (n *nodeService) UpdateNodeLabels(selectedCluster string, nodeName string, labels map[string]string) {
 	n.lock.Lock()

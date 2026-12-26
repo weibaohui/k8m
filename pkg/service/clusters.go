@@ -60,6 +60,7 @@ func (c *clusterService) SetRegisterCallbackFunc(callback func(cluster *ClusterC
 }
 
 type ClusterConfig struct {
+	identityMu              sync.Mutex
 	ClusterID               string                         `json:"cluster_id,omitempty"`    // 自动生成，不要赋值
 	ClusterMD               string                         `json:"cluster_md,omitempty"`    // 自动生成，不要赋值
 	FileName                string                         `json:"fileName,omitempty"`      // kubeconfig 文件名称
@@ -168,6 +169,12 @@ func (c *ClusterConfig) resetWatchLifecycle() {
 	c.PVCStatusAggregated = false
 	c.PVStatusAggregated = false
 	c.IngressStatusAggregated = false
+	c.approvedTarget = nil
+	PodService().ResetLifecycleData(c.GetClusterID())
+	NodeService().ResetLifecycleData(c.GetClusterID())
+	PVCService().ResetLifecycleData(c.GetClusterID())
+	PVService().ResetLifecycleData(c.GetClusterID())
+	IngressService().ResetLifecycleData(c.GetClusterID())
 }
 func (c *ClusterConfig) GetKubeconfig() string {
 	return string(c.kubeConfig)
@@ -175,8 +182,20 @@ func (c *ClusterConfig) GetKubeconfig() string {
 
 // GetClusterID 根据ClusterConfig，按照 文件名+context名称 获取clusterID
 func (c *ClusterConfig) GetClusterID() string {
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	c.setIdentityNoLock()
+	return c.ClusterID
+}
 
-	// 原有逻辑
+func (c *ClusterConfig) GetClusterMD() string {
+	c.identityMu.Lock()
+	defer c.identityMu.Unlock()
+	c.setIdentityNoLock()
+	return c.ClusterMD
+}
+
+func (c *ClusterConfig) setIdentityNoLock() {
 	id := fmt.Sprintf("%s/%s", c.FileName, c.ContextName)
 	if c.IsInCluster {
 		id = "InCluster"
@@ -186,7 +205,6 @@ func (c *ClusterConfig) GetClusterID() string {
 	}
 	c.ClusterID = id
 	c.ClusterMD = utils.MD5Hex(id)
-	return id
 }
 
 func (c *ClusterConfig) GetRestConfig() *rest.Config {
@@ -384,6 +402,10 @@ func (c *clusterService) DelayStartFunc(f func()) {
 // 中文函数注释：尝试连接指定集群。仅在集群不在"已连接"或"连接中"状态时执行实际连接操作。
 // 连接过程会先清理旧的连接资源，再尝试重新注册。注意此函数不负责重试逻辑，重试由上层的自动重连循环处理。
 func (c *clusterService) Connect(clusterID string) {
+	connectLock := c.replacementMutex(clusterID)
+	connectLock.Lock()
+	defer connectLock.Unlock()
+
 	klog.V(4).Infof("连接集群 %s 开始", clusterID)
 
 	cc := c.GetClusterByID(clusterID)
@@ -404,7 +426,7 @@ func (c *clusterService) Connect(clusterID string) {
 		cc.ClusterConnectStatus = constants.ClusterConnectStatusConnecting
 
 		// 尝试注册集群
-		_, err := c.RegisterCluster(cc)
+		_, err := c.registerManagedCluster(cc)
 		if err != nil {
 			klog.V(4).Infof("集群[%s] 连接失败: %v，等待下一次重试", clusterID, err)
 			// 注意：这里不设置状态，让上层重试循环继续工作
@@ -453,6 +475,7 @@ func (c *clusterService) disconnectWithOptionNoLock(clusterID string, stopReconn
 	cc.Err = ""
 	cc.ClusterConnectStatus = constants.ClusterConnectStatusDisconnected
 	cc.resetWatchLifecycle()
+	cc.approvedTarget = nil
 	// 从kom解除
 	kom.Clusters().RemoveClusterById(clusterID)
 	klog.V(6).Infof("Disconnect 完成清理集群 %s", clusterID)
@@ -731,6 +754,7 @@ func (c *clusterService) addToClusterListNoLock(clusterConfig *ClusterConfig) (*
 		existing.Timeout = clusterConfig.Timeout
 		existing.QPS = clusterConfig.QPS
 		existing.Burst = clusterConfig.Burst
+		existing.approvedTarget = clusterConfig.approvedTarget
 		return existing, nil
 	}
 	c.clusterConfigs = append(c.clusterConfigs, clusterConfig)
@@ -995,13 +1019,18 @@ func (c *clusterService) registerManagedCluster(clusterConfig *ClusterConfig) (b
 
 // UnregisterByRootID 注销由 RegisterKubeconfigByID 引入的集群，同步清理连接状态和自动重连。
 func (c *clusterService) UnregisterByRootID(clusterID string) bool {
-	if clusterConfig := c.GetClusterByID(clusterID); clusterConfig != nil {
-		c.Disconnect(clusterConfig.GetClusterID())
+	c.clusterMu.Lock()
+	clusterConfig := c.getClusterByIDNoLock(clusterID)
+	if clusterConfig != nil {
+		exactID := clusterConfig.GetClusterID()
+		c.clusterMu.Unlock()
+		c.Disconnect(exactID)
 		return true
 	}
 	found := false
 	configs := make([]*ClusterConfig, len(c.clusterConfigs))
 	copy(configs, c.clusterConfigs)
+	c.clusterMu.Unlock()
 	for _, clusterConfig := range configs {
 		if clusterConfig == nil || clusterConfig.FileName != clusterID {
 			continue
