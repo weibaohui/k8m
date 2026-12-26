@@ -195,6 +195,18 @@ func secureUnregisterClusterHandler(ctx context.Context, request mcp2.CallToolRe
 	}, nil)
 }
 
+// SecureRegisterClusterTool 只声明 MCP 注册入口实际支持的参数，避免路径型输入看起来仍然可用。
+func SecureRegisterClusterTool() mcp2.Tool {
+	return mcp2.NewTool(
+		"register_k8s_cluster",
+		mcp2.WithDescription("使用kubeconfig内容注册新的Kubernetes集群 / Register a Kubernetes cluster from kubeconfig content"),
+		mcp2.WithTitleAnnotation("Register Cluster"),
+		mcp2.WithDestructiveHintAnnotation(true),
+		mcp2.WithString("cluster_id", mcp2.Required(), mcp2.Description("集群的唯一标识符 / Unique identifier for the cluster")),
+		mcp2.WithString("kubeconfig_content", mcp2.Required(), mcp2.Description("kubeconfig内容 / Kubeconfig content")),
+	)
+}
+
 func SaveYamlTemplateTool() mcp2.Tool {
 	return mcp2.NewTool(
 		"save_k8s_yaml_template",
@@ -235,7 +247,7 @@ func SaveYamlTemplateToolHandler(ctx context.Context, request mcp2.CallToolReque
 func GetMcpSSEServer() *server.SSEServer {
 	sc := createServerConfig("/mcp/k8m")
 	serv := mcp.GetMCPServerWithOption(sc)
-	serv.AddTool(komClusterTools.RegisterCluster(), secureRegisterClusterHandler)
+	serv.AddTool(SecureRegisterClusterTool(), secureRegisterClusterHandler)
 	serv.AddTool(komClusterTools.UnregisterCluster(), secureUnregisterClusterHandler)
 	serv.AddTool(SaveYamlTemplateTool(), SaveYamlTemplateToolHandler)
 	return mcp.GetMCPSSEServerWithServerAndOption(serv, sc)

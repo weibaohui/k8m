@@ -6,6 +6,7 @@ import (
 	"github.com/weibaohui/k8m/internal/dao"
 	"github.com/weibaohui/k8m/pkg/comm/utils"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 type ApiKey struct {
@@ -24,7 +25,21 @@ func (c *ApiKey) List(params *dao.Params, queryFuncs ...func(*gorm.DB) *gorm.DB)
 }
 
 func (c *ApiKey) Save(params *dao.Params, queryFuncs ...func(*gorm.DB) *gorm.DB) error {
-	return dao.GenericSave(params, c, queryFuncs...)
+	return c.SaveWithDB(dao.DB(), params, queryFuncs...)
+}
+
+func (c *ApiKey) SaveWithDB(db *gorm.DB, params *dao.Params, queryFuncs ...func(*gorm.DB) *gorm.DB) error {
+	if params == nil {
+		params = &dao.Params{Queries: make(map[string]any)}
+	}
+	if c.CreatedBy == "" && params.UserName != "" {
+		c.CreatedBy = params.UserName
+	}
+	db = db.Session(&gorm.Session{Logger: logger.Discard}).Model(c)
+	for _, queryFunc := range queryFuncs {
+		db = queryFunc(db)
+	}
+	return db.Save(c).Error
 }
 
 func (c *ApiKey) Delete(params *dao.Params, ids string, queryFuncs ...func(*gorm.DB) *gorm.DB) error {

@@ -2,6 +2,7 @@ package dao
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -27,17 +28,23 @@ var (
 // connDB 初始化并返回全局唯一的 GORM 数据库连接实例。
 // 若数据库文件不存在，则自动创建所需目录和文件，并设置最大连接数为 1。
 // 返回数据库连接实例和初始化过程中遇到的错误。
+func newDBLoggerConfig() logger.Config {
+	return logger.Config{
+		SlowThreshold:             time.Second,
+		LogLevel:                  logger.Info,
+		IgnoreRecordNotFoundError: true,
+		ParameterizedQueries:      true,
+		Colorful:                  true,
+	}
+}
+
+func newDBLogger(writer io.Writer) logger.Interface {
+	return logger.New(log.New(writer, "\r\n", log.LstdFlags), newDBLoggerConfig())
+}
+
 func connDB() (*gorm.DB, error) {
 	once.Do(func() {
-		customLogger := logger.New(
-			log.New(os.Stdout, "\r\n", log.LstdFlags), // io writer
-			logger.Config{
-				SlowThreshold:             time.Second, // 慢 SQL 阈值
-				LogLevel:                  logger.Info, // 日志级别
-				IgnoreRecordNotFoundError: true,        // 忽略记录未找到错误
-				Colorful:                  true,        // 禁用彩色打印
-			},
-		)
+		customLogger := newDBLogger(os.Stdout)
 
 		cfg := flag.Init()
 		if cfg.DBDriver == "sqlite" {

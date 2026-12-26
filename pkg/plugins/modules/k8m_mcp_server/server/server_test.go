@@ -171,3 +171,26 @@ func TestMCPSSEDoesNotLogAuthorizationToken(t *testing.T) {
 		t.Fatalf("MCP日志不得记录Authorization凭证: %q", logOutput)
 	}
 }
+
+func TestSecureRegisterToolSchemaMatchesHandler(t *testing.T) {
+	tool := SecureRegisterClusterTool()
+	if tool.Name != "register_k8s_cluster" {
+		t.Fatalf("工具名称不正确: %s", tool.Name)
+	}
+	properties := tool.InputSchema.Properties
+	if len(properties) != 2 {
+		t.Fatalf("schema应只声明cluster_id和kubeconfig_content，实际 %#v", properties)
+	}
+	if _, ok := properties["kubeconfig_path"]; ok {
+		t.Fatal("处理器不支持kubeconfig_path，schema不得声明该参数")
+	}
+	required := map[string]bool{}
+	for _, name := range tool.InputSchema.Required {
+		required[name] = true
+	}
+	for _, name := range []string{"cluster_id", "kubeconfig_content"} {
+		if !required[name] {
+			t.Fatalf("schema应将 %s 标记为required", name)
+		}
+	}
+}

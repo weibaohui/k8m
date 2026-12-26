@@ -31,6 +31,7 @@ type clusterService struct {
 	clusterConfigs        []*ClusterConfig                    // 文件名+context名称 -> 集群配置
 	AggregateDelaySeconds int                                 // 聚合延迟时间
 	callbackRegisterFunc  func(cluster *ClusterConfig) func() // 用来注册回调参数的回调方法
+	registerClusterFunc   func(cluster *ClusterConfig) (bool, error)
 }
 
 func newClusterService() *clusterService {
@@ -89,6 +90,7 @@ type ClusterConfigSource string
 
 var ClusterConfigSourceFile ClusterConfigSource = "File"
 var ClusterConfigSourceDB ClusterConfigSource = "DB"
+var ClusterConfigSourceMCP ClusterConfigSource = "MCP"
 var ClusterConfigSourceInCluster ClusterConfigSource = "InCluster"
 var ClusterConfigSourceAWS ClusterConfigSource = "AWS"
 
@@ -538,14 +540,16 @@ func (c *clusterService) ScanClustersInDir(path string) {
 
 }
 func (c *clusterService) ScanClustersInDB() {
-
 	var list []*models.KubeConfig
 	err := dao.DB().Model(&models.KubeConfig{}).Find(&list).Error
 	if err != nil {
 		klog.Errorf("查询集群失败: %v", err)
 		return
 	}
+	c.scanClustersInDB(list)
+}
 
+func (c *clusterService) scanClustersInDB(list []*models.KubeConfig) {
 	for i, cc := range c.clusterConfigs {
 		if cc.Source == ClusterConfigSourceDB || cc.Source == ClusterConfigSourceAWS {
 			// 查一下list中是否存在
@@ -635,12 +639,25 @@ func (c *clusterService) ScanClustersInDB() {
 	}
 }
 
-func (c *clusterService) AddToClusterList(clusterConfig *ClusterConfig) {
+func (c *clusterService) AddToClusterList(clusterConfig *ClusterConfig) *ClusterConfig {
 	// 判断是否已经存在
-	if c.GetClusterByID(clusterConfig.GetClusterID()) != nil {
-		return
+	if existing := c.GetClusterByID(clusterConfig.GetClusterID()); existing != nil {
+		existing.ClusterName = clusterConfig.ClusterName
+		existing.ContextName = clusterConfig.ContextName
+		existing.UserName = clusterConfig.UserName
+		existing.Namespace = clusterConfig.Namespace
+		existing.Server = clusterConfig.Server
+		existing.kubeConfig = clusterConfig.kubeConfig
+		existing.Source = clusterConfig.Source
+		existing.DBID = clusterConfig.DBID
+		existing.ProxyURL = clusterConfig.ProxyURL
+		existing.Timeout = clusterConfig.Timeout
+		existing.QPS = clusterConfig.QPS
+		existing.Burst = clusterConfig.Burst
+		return existing
 	}
 	c.clusterConfigs = append(c.clusterConfigs, clusterConfig)
+	return clusterConfig
 }
 
 // RegisterKubeconfigByID 通过 kubeconfig 内容注册集群，并保持 ClusterService 与 kom 的状态一致。
@@ -681,14 +698,21 @@ func (c *clusterService) RegisterKubeconfigByID(clusterID, kubeconfigContent str
 		kubeConfig:           []byte(kubeconfigContent),
 		Server:               cluster.Server,
 		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
-		Source:               ClusterConfigSourceDB,
+		Source:               ClusterConfigSourceMCP,
 	}
-	c.AddToClusterList(clusterConfig)
+	managedConfig := c.AddToClusterList(clusterConfig)
 
-	if _, err := c.RegisterCluster(clusterConfig); err != nil {
-		return clusterConfig, err
+	if _, err := c.registerManagedCluster(managedConfig); err != nil {
+		return managedConfig, err
 	}
-	return clusterConfig, nil
+	return managedConfig, nil
+}
+
+func (c *clusterService) registerManagedCluster(clusterConfig *ClusterConfig) (bool, error) {
+	if c.registerClusterFunc != nil {
+		return c.registerClusterFunc(clusterConfig)
+	}
+	return c.RegisterCluster(clusterConfig)
 }
 
 // UnregisterByRootID 注销由 RegisterKubeconfigByID 引入的集群，同步清理连接状态和自动重连。
@@ -697,14 +721,15 @@ func (c *clusterService) UnregisterByRootID(clusterID string) bool {
 		c.Disconnect(clusterConfig.GetClusterID())
 		return true
 	}
+	found := false
 	for _, clusterConfig := range c.clusterConfigs {
 		if clusterConfig == nil || clusterConfig.FileName != clusterID {
 			continue
 		}
 		c.Disconnect(clusterConfig.GetClusterID())
-		return true
+		found = true
 	}
-	return false
+	return found
 }
 
 // Deprecated
@@ -876,6 +901,13 @@ func (c *clusterService) LoadRestConfig(config *ClusterConfig) error {
 		}
 		bytes := []byte(strings.Join(lines, "\n"))
 		restConfig, err = clientcmd.RESTConfigFromKubeConfig(bytes)
+		if err != nil {
+			klog.V(4).Infof("解析集群REST配置失败 %s: %v", config.GetClusterID(), err)
+			config.restConfig = nil
+			config.Err = err.Error()
+			config.ClusterConnectStatus = constants.ClusterConnectStatusFailed
+			return err
+		}
 
 	}
 	config.restConfig = restConfig

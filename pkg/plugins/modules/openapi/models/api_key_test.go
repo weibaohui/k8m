@@ -1,10 +1,15 @@
 package models
 
 import (
+	"bytes"
+	"log"
+	"strings"
 	"testing"
 
 	"github.com/glebarez/sqlite"
+	"github.com/weibaohui/k8m/internal/dao"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func TestAPIKeyDeleteIsOwnershipScoped(t *testing.T) {
@@ -38,5 +43,30 @@ func TestAPIKeyDeleteIsOwnershipScoped(t *testing.T) {
 	deleted, err := (&ApiKey{}).DeleteOwnedWithDB(db, "2", "bob")
 	if err != nil || deleted.Key != "bob-token" {
 		t.Fatalf("bob删除自己的密钥应成功: key=%#v err=%v", deleted, err)
+	}
+}
+
+func TestAPIKeyCreationUsesSilentSQLLogger(t *testing.T) {
+	var logs bytes.Buffer
+	db, err := gorm.Open(sqlite.Open(t.TempDir()+"/api-key-create-log-test.db"), &gorm.Config{
+		Logger: logger.New(log.New(&logs, "", 0), logger.Config{LogLevel: logger.Info}),
+	})
+	if err != nil {
+		t.Fatalf("打开测试库失败: %v", err)
+	}
+	if err := db.AutoMigrate(&ApiKey{}); err != nil {
+		t.Fatalf("迁移测试表失败: %v", err)
+	}
+	key := &ApiKey{Username: "alice", Key: "session-token-credential"}
+	if err := key.SaveWithDB(db, &dao.Params{UserName: "alice"}); err != nil {
+		t.Fatalf("创建密钥失败: %v", err)
+	}
+
+	logOutput := logs.String()
+	if strings.Contains(logOutput, key.Key) {
+		t.Fatalf("创建日志不应包含会话token: %s", logOutput)
+	}
+	if strings.Contains(logOutput, "INSERT INTO") {
+		t.Fatalf("凭证创建应使用静默日志会话: %s", logOutput)
 	}
 }
