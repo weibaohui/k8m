@@ -73,6 +73,16 @@ func (p *podService) lifecycleCurrentNoLock(selectedCluster string, generation u
 	return current == generation
 }
 
+func (p *podService) withLifecycleGeneration(selectedCluster string, generation uint64, write func()) bool {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+		return false
+	}
+	write()
+	return true
+}
+
 func (p *podService) getPodCount(selectedCluster string, namespace string) int {
 	p.lock.RLock()
 	defer p.lock.RUnlock()
@@ -336,6 +346,31 @@ func (p *podService) CacheKey(item *v1.Pod) string {
 
 }
 func (p *podService) CacheAllocatedStatus(selectedCluster string, item *v1.Pod) {
+	p.withLifecycleGeneration(selectedCluster, 0, func() {
+		p.cacheAllocatedStatusNoLock(selectedCluster, item)
+	})
+}
+
+func (p *podService) CacheAllocatedStatusGeneration(selectedCluster string, item *v1.Pod, generation uint64) bool {
+	return p.withLifecycleGeneration(selectedCluster, generation, func() {
+		p.cacheAllocatedStatusNoLock(selectedCluster, item)
+	})
+}
+
+func (p *podService) ReplaceCacheAllocatedStatusGeneration(selectedCluster string, item *v1.Pod, generation uint64) bool {
+	return p.withLifecycleGeneration(selectedCluster, generation, func() {
+		p.removeCacheAllocatedStatusNoLock(selectedCluster, item)
+		p.cacheAllocatedStatusNoLock(selectedCluster, item)
+	})
+}
+
+func (p *podService) RemoveCacheAllocatedStatusGeneration(selectedCluster string, item *v1.Pod, generation uint64) bool {
+	return p.withLifecycleGeneration(selectedCluster, generation, func() {
+		p.removeCacheAllocatedStatusNoLock(selectedCluster, item)
+	})
+}
+
+func (p *podService) cacheAllocatedStatusNoLock(selectedCluster string, item *v1.Pod) {
 	podName := item.GetName()
 	ns := item.GetNamespace()
 	cacheKey := p.CacheKey(item)
@@ -346,9 +381,16 @@ func (p *podService) CacheAllocatedStatus(selectedCluster string, item *v1.Pod) 
 	})
 
 }
-func (p *podService) RemoveCacheAllocatedStatus(selectedCluster string, item *v1.Pod) {
+
+func (p *podService) removeCacheAllocatedStatusNoLock(selectedCluster string, item *v1.Pod) {
 	cacheKey := p.CacheKey(item)
 	kom.Cluster(selectedCluster).ClusterCache().Del(cacheKey)
+}
+
+func (p *podService) RemoveCacheAllocatedStatus(selectedCluster string, item *v1.Pod) {
+	p.withLifecycleGeneration(selectedCluster, 0, func() {
+		p.removeCacheAllocatedStatusNoLock(selectedCluster, item)
+	})
 }
 
 func (p *podService) Watch() {
@@ -396,10 +438,9 @@ func (p *podService) watchSingleCluster(cluster *ClusterConfig) watch.Interface 
 			// 处理事件
 			switch event.Type {
 			case watch.Added:
-				if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+				if !p.CacheAllocatedStatusGeneration(selectedCluster, &pod, generation) {
 					continue
 				}
-				p.CacheAllocatedStatus(selectedCluster, &pod)
 				if err := p.IncreasePodCountGeneration(selectedCluster, &pod, generation); err != nil {
 					klog.V(6).Infof("get pod resource error %s/%s: %v", pod.Namespace, pod.Name, err)
 				}
@@ -407,19 +448,16 @@ func (p *podService) watchSingleCluster(cluster *ClusterConfig) watch.Interface 
 				p.UpdatePodLabelsGeneration(selectedCluster, pod.Namespace, pod.Name, pod.Labels, generation)
 				klog.V(6).Infof("%s 添加Pod [ %s/%s ] 标签数量: %d\n", selectedCluster, pod.Namespace, pod.Name, len(pod.Labels))
 			case watch.Modified:
-				if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+				if !p.ReplaceCacheAllocatedStatusGeneration(selectedCluster, &pod, generation) {
 					continue
 				}
-				p.RemoveCacheAllocatedStatus(selectedCluster, &pod)
-				p.CacheAllocatedStatus(selectedCluster, &pod)
 				// 修改Pod时，更新Pod标签
 				p.UpdatePodLabelsGeneration(selectedCluster, pod.Namespace, pod.Name, pod.Labels, generation)
 				klog.V(6).Infof("%s 修改Pod [ %s/%s ] 标签数量: %d\n", selectedCluster, pod.Namespace, pod.Name, len(pod.Labels))
 			case watch.Deleted:
-				if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+				if !p.RemoveCacheAllocatedStatusGeneration(selectedCluster, &pod, generation) {
 					continue
 				}
-				p.RemoveCacheAllocatedStatus(selectedCluster, &pod)
 				p.ReducePodCountGeneration(selectedCluster, &pod, generation)
 				// 删除Pod时，删除Pod标签
 				p.DeletePodLabelsGeneration(selectedCluster, pod.Namespace, pod.Name, generation)

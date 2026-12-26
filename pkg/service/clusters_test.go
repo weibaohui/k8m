@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1160,7 +1161,11 @@ func TestUnregisterWaitsForActiveConnect(t *testing.T) {
 	go func() {
 		unregisterDone <- clusterService.UnregisterByRootID(config.GetClusterID())
 	}()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case completed := <-unregisterDone:
+		t.Fatalf("注册阻塞期间注销不得提前完成，提前返回: %v", completed)
+	case <-time.After(50 * time.Millisecond):
+	}
 	if registrationCalls.Load() != 1 {
 		t.Fatalf("注销应等待进行中的注册，注册调用次数: %d", registrationCalls.Load())
 	}
@@ -1171,6 +1176,51 @@ func TestUnregisterWaitsForActiveConnect(t *testing.T) {
 	<-connectDone
 	if config.ClusterConnectStatus != constants.ClusterConnectStatusDisconnected || config.registrationToken == 0 {
 		t.Fatalf("注销后不得保持连接状态: %#v", config)
+	}
+}
+
+func TestPodCacheWriteRacesWithLifecycleReset(t *testing.T) {
+	target, _ := mockClusterAPI(t, http.StatusOK)
+	clusterService := &clusterService{}
+	config := &ClusterConfig{
+		FileName:             "pod-cache-race",
+		ContextName:          "mock",
+		Server:               target.URL,
+		kubeConfig:           []byte(kubeconfigForServer(target.URL)),
+		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+		Source:               ClusterConfigSourceMCP,
+		approvedTarget:       approvedTargetFromURL(t, target.URL, net.ParseIP("127.0.0.1")),
+	}
+	managed, err := clusterService.replaceManagedCluster(config)
+	if err != nil {
+		t.Fatalf("准备Pod缓存race测试集群失败: %v", err)
+	}
+	clusterID := managed.GetClusterID()
+	generation := managed.LifecycleGeneration()
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cache-race", Namespace: "default", ResourceVersion: "1"}}
+	cacheKey := PodService().CacheKey(&pod)
+	cache := kom.Cluster(clusterID).ClusterCache()
+	cache.Set(cacheKey, []*kom.ResourceUsageRow{}, 100)
+	cache.Wait()
+	t.Cleanup(func() {
+		kom.Clusters().RemoveClusterById(clusterID)
+		PodService().ResetLifecycleDataGeneration(clusterID, PodService().nextGeneration(clusterID))
+	})
+
+	const attempts = 100
+	for attempt := 0; attempt < attempts; attempt++ {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			PodService().CacheAllocatedStatusGeneration(clusterID, &pod, generation)
+		}()
+		go func() {
+			defer wg.Done()
+			managed.resetWatchLifecycle()
+		}()
+		wg.Wait()
+		generation = managed.LifecycleGeneration()
 	}
 }
 
