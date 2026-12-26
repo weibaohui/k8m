@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/rest"
 )
 
 type fakeWatcher struct {
@@ -304,6 +305,15 @@ func replaceRealKomCluster(t *testing.T, clusterService *clusterService, cluster
 		Source:               ClusterConfigSourceMCP,
 		Timeout:              2,
 	}
+	parsed, parseErr := url.Parse(server)
+	if parseErr != nil {
+		t.Fatalf("解析测试集群地址失败: %v", parseErr)
+	}
+	port := parsed.Port()
+	if port == "" {
+		port = "443"
+	}
+	config.approvedTarget = &approvedClusterTarget{Host: parsed.Hostname(), Port: port, IP: net.ParseIP("127.0.0.1")}
 	replaced, err := clusterService.replaceManagedCluster(config)
 	if err != nil {
 		t.Fatalf("注册集群 %s 失败: %v", server, err)
@@ -601,21 +611,21 @@ func TestReplacementResetsClusterScopedLifecycleData(t *testing.T) {
 
 	pod.lock.Lock()
 	pod.CountList = append(pod.CountList,
-		&StatusCount{ClusterName: clusterID, Namespace: "default", PodCount: 3},
+		&StatusCount{ClusterName: managedClusterID, Namespace: "default", PodCount: 3},
 		&StatusCount{ClusterName: otherID, Namespace: "default", PodCount: 1},
 	)
 	pod.lock.Unlock()
-	pod.UpdatePodLabels(clusterID, "default", "old", map[string]string{"app": "old"})
+	pod.UpdatePodLabels(managedClusterID, "default", "old", map[string]string{"app": "old"})
 	pod.UpdatePodLabels(managedClusterID, "default", "old", map[string]string{"app": "old"})
 	pod.UpdatePodLabels(otherID, "default", "kept", map[string]string{"app": "kept"})
-	node.UpdateNodeLabels(clusterID, "old-node", map[string]string{"zone": "old"})
+	node.UpdateNodeLabels(managedClusterID, "old-node", map[string]string{"zone": "old"})
 	node.UpdateNodeLabels(managedClusterID, "old-node", map[string]string{"zone": "old"})
 	node.UpdateNodeLabels(otherID, "kept-node", map[string]string{"zone": "kept"})
-	pvc.IncreasePVCCount(clusterID, &corev1.PersistentVolumeClaim{Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: ptrTo("old")}})
+	pvc.IncreasePVCCount(managedClusterID, &corev1.PersistentVolumeClaim{Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: ptrTo("old")}})
 	pvc.IncreasePVCCount(otherID, &corev1.PersistentVolumeClaim{Spec: corev1.PersistentVolumeClaimSpec{StorageClassName: ptrTo("kept")}})
-	pv.IncreasePVCount(clusterID, &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{StorageClassName: "old"}})
+	pv.IncreasePVCount(managedClusterID, &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{StorageClassName: "old"}})
 	pv.IncreasePVCount(otherID, &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{StorageClassName: "kept"}})
-	ingress.IncreaseIngressCount(clusterID, &networkingv1.Ingress{Spec: networkingv1.IngressSpec{IngressClassName: ptrTo("old")}})
+	ingress.IncreaseIngressCount(managedClusterID, &networkingv1.Ingress{Spec: networkingv1.IngressSpec{IngressClassName: ptrTo("old")}})
 	ingress.IncreaseIngressCount(otherID, &networkingv1.Ingress{Spec: networkingv1.IngressSpec{IngressClassName: ptrTo("kept")}})
 
 	config.kubeConfig = []byte(kubeconfigForServer("https://replacement.cluster.invalid"))
@@ -662,15 +672,15 @@ func TestPodAddedAfterLifecycleResetIsCountedOnce(t *testing.T) {
 	}
 
 	podService := PodService()
-	podService.CountList = append(podService.CountList, &StatusCount{ClusterName: clusterID, Namespace: "default", PodCount: 1})
 	clusterConfig := &ClusterConfig{FileName: clusterID, ContextName: "mock"}
 	managedClusterID := clusterConfig.GetClusterID()
+	podService.CountList = append(podService.CountList, &StatusCount{ClusterName: managedClusterID, Namespace: "default", PodCount: 1})
 	t.Cleanup(func() {
 		podService.ResetLifecycleData(managedClusterID)
 	})
 	clusterConfig.resetWatchLifecycle()
 
-	podService.increasePodCountWithUsage(managedClusterID, &pod, usage)
+	podService.increasePodCountWithUsage(managedClusterID, &pod, usage, clusterConfig.LifecycleGeneration())
 	podService.lock.RLock()
 	count := 0
 	for _, item := range podService.CountList {
@@ -764,6 +774,7 @@ func TestConnectFailureWaitsBeforeReplacementCommits(t *testing.T) {
 		Server:               "https://connect.invalid",
 		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
 		Source:               ClusterConfigSourceMCP,
+		approvedTarget:       &approvedClusterTarget{Host: "connect.invalid", Port: "443", IP: net.ParseIP("172.16.50.1")},
 	}
 	clusterService.clusterConfigs = []*ClusterConfig{existing}
 	if clusterService.GetClusterByID(existing.GetClusterID()) != existing {
@@ -954,5 +965,247 @@ func TestLoadRestConfigReturnsRESTParseErrorWithoutPanic(t *testing.T) {
 	}
 	if clusterConfig.ClusterConnectStatus != constants.ClusterConnectStatusFailed || !strings.Contains(clusterConfig.Err, "proxy") {
 		t.Fatalf("解析失败状态不正确: %#v", clusterConfig)
+	}
+}
+
+func TestConnectKeepsApprovedTargetAndInstallsGuard(t *testing.T) {
+	target, requests := mockClusterAPI(t, http.StatusOK)
+	clusterService := &clusterService{}
+	parsed, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatalf("解析测试地址失败: %v", err)
+	}
+	clusterConfig := &ClusterConfig{
+		FileName:             "reconnect",
+		ContextName:          "mock",
+		Server:               target.URL,
+		kubeConfig:           []byte(kubeconfigForServer(target.URL)),
+		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+		Source:               ClusterConfigSourceMCP,
+		approvedTarget: &approvedClusterTarget{
+			Host: "private.cluster.internal",
+			Port: parsed.Port(),
+			IP:   net.ParseIP("172.16.60.10"),
+		},
+	}
+	clusterService.clusterConfigs = []*ClusterConfig{clusterConfig}
+	clusterService.registerClusterFunc = func(config *ClusterConfig) (bool, error) {
+		if err := clusterService.LoadRestConfig(config); err != nil {
+			if !strings.Contains(err.Error(), "超出已批准地址") {
+				return false, err
+			}
+		}
+		if config.restConfig == nil || config.restConfig.Dial == nil || config.restConfig.WrapTransport == nil {
+			t.Errorf("重连后应保留出站guard: %#v", config.restConfig)
+		}
+		client, err := rest.HTTPClientFor(config.restConfig)
+		if err != nil {
+			return false, err
+		}
+		response, clientErr := client.Get(target.URL + "/version")
+		if clientErr == nil {
+			_ = response.Body.Close()
+		}
+		if clientErr == nil || !strings.Contains(clientErr.Error(), "超出已批准地址") {
+			return false, fmt.Errorf("未批准目标应被guard拒绝: err=%v", clientErr)
+		}
+		config.ClusterConnectStatus = constants.ClusterConnectStatusConnected
+		config.Err = ""
+		return true, nil
+	}
+
+	clusterService.Connect(clusterConfig.GetClusterID())
+	if *requests != 0 {
+		t.Fatalf("guard拒绝后不得访问集群API: %d", *requests)
+	}
+	if clusterConfig.ClusterConnectStatus != constants.ClusterConnectStatusConnected {
+		t.Fatalf("保留approvedTarget的重连应成功: %#v", clusterConfig)
+	}
+}
+
+func TestConnectRejectsMCPConfigWithoutApprovedTarget(t *testing.T) {
+	clusterService := &clusterService{}
+	config := &ClusterConfig{
+		FileName:             "no-target",
+		ContextName:          "mock",
+		Server:               "https://private.cluster.internal:6443",
+		kubeConfig:           []byte(kubeconfigForServer("https://private.cluster.internal:6443")),
+		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+		Source:               ClusterConfigSourceMCP,
+	}
+	clusterService.clusterConfigs = []*ClusterConfig{config}
+	clusterService.registerClusterFunc = func(*ClusterConfig) (bool, error) {
+		t.Error("缺少approvedTarget时不得注册")
+		return true, nil
+	}
+
+	clusterService.Connect(config.GetClusterID())
+	if config.ClusterConnectStatus != constants.ClusterConnectStatusFailed || config.restConfig != nil {
+		t.Fatalf("MCP缺少approvedTarget应拒绝连接: %#v", config)
+	}
+}
+
+func TestWatcherGenerationIsolatesLateEvents(t *testing.T) {
+	podService := PodService()
+	nodeService := NodeService()
+	config := &ClusterConfig{FileName: "late-events", ContextName: "mock"}
+	clusterID := config.GetClusterID()
+	oldGeneration := config.LifecycleGeneration()
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "late", Namespace: "default", ResourceVersion: "1"}}
+	usage := &kom.ResourceUsageResult{}
+
+	t.Cleanup(func() {
+		podService.ResetLifecycleDataGeneration(clusterID, config.LifecycleGeneration())
+		nodeService.ResetLifecycleDataGeneration(clusterID, config.LifecycleGeneration())
+	})
+
+	config.resetWatchLifecycle()
+	staleGeneration := oldGeneration
+	currentGeneration := config.LifecycleGeneration()
+
+	podService.increasePodCountWithUsage(clusterID, &pod, usage, staleGeneration)
+	podService.UpdatePodLabelsGeneration(clusterID, pod.Namespace, pod.Name, map[string]string{"app": "stale"}, staleGeneration)
+	nodeService.UpdateNodeLabelsGeneration(clusterID, "late-node", map[string]string{"zone": "stale"}, staleGeneration)
+
+	if podService.getPodCount(clusterID, pod.Namespace) != 0 || len(podService.GetAllPodLabels(clusterID)) != 0 {
+		t.Fatalf("过期Pod事件不得写入: count=%d labels=%#v", podService.getPodCount(clusterID, pod.Namespace), podService.GetAllPodLabels(clusterID))
+	}
+	if len(nodeService.GetAllNodeLabels(clusterID)) != 0 {
+		t.Fatalf("过期Node事件不得恢复标签: %#v", nodeService.GetAllNodeLabels(clusterID))
+	}
+
+	podService.increasePodCountWithUsage(clusterID, &pod, usage, currentGeneration)
+	podService.UpdatePodLabelsGeneration(clusterID, pod.Namespace, pod.Name, map[string]string{"app": "current"}, currentGeneration)
+	nodeService.UpdateNodeLabelsGeneration(clusterID, "current-node", map[string]string{"zone": "current"}, currentGeneration)
+	if podService.getPodCount(clusterID, pod.Namespace) != 1 || len(nodeService.GetAllNodeLabels(clusterID)) != 1 {
+		t.Fatalf("当前代际事件应写入: count=%d labels=%#v", podService.getPodCount(clusterID, pod.Namespace), nodeService.GetAllNodeLabels(clusterID))
+	}
+}
+
+func TestIncreasePodCountThroughPublicEntryReleasesLock(t *testing.T) {
+	target, _ := mockClusterAPI(t, http.StatusOK)
+	clusterService := &clusterService{}
+	config := &ClusterConfig{
+		FileName:             "pod-entry",
+		ContextName:          "mock",
+		Server:               target.URL,
+		kubeConfig:           []byte(kubeconfigForServer(target.URL)),
+		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+		Source:               ClusterConfigSourceMCP,
+		approvedTarget:       approvedTargetFromURL(t, target.URL, net.ParseIP("127.0.0.1")),
+	}
+	replaced, err := clusterService.replaceManagedCluster(config)
+	if err != nil {
+		t.Fatalf("准备真实kom集群失败: %v", err)
+	}
+	clusterID := replaced.GetClusterID()
+	t.Cleanup(func() {
+		kom.Clusters().RemoveClusterById(clusterID)
+		PodService().ResetLifecycleDataGeneration(clusterID, replaced.LifecycleGeneration())
+	})
+
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "entry", Namespace: "default", ResourceVersion: "1"}}
+	usage := &kom.ResourceUsageResult{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m")}}
+	cacheKey := fmt.Sprintf("PodResourceUsage/%s/%s/%s", pod.Namespace, pod.Name, pod.ResourceVersion)
+	kom.Cluster(clusterID).ClusterCache().Set(cacheKey, usage, 100)
+	kom.Cluster(clusterID).ClusterCache().Wait()
+	go PodService().IncreasePodCount(clusterID, &pod)
+
+	lockAcquired := make(chan struct{})
+	go func() {
+		PodService().lock.Lock()
+		close(lockAcquired)
+		PodService().lock.Unlock()
+	}()
+	select {
+	case <-lockAcquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("IncreasePodCount入口不得永久持有Pod锁")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if PodService().getPodCount(clusterID, pod.Namespace) != 1 {
+		t.Fatalf("实际IncreasePodCount入口应完成计数: %d", PodService().getPodCount(clusterID, pod.Namespace))
+	}
+}
+
+func TestUnregisterWaitsForActiveConnect(t *testing.T) {
+	clusterService := &clusterService{}
+	config := &ClusterConfig{
+		FileName:             "unregister-live",
+		ContextName:          "mock",
+		Server:               "https://connect.invalid",
+		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+		Source:               ClusterConfigSourceMCP,
+		approvedTarget:       &approvedClusterTarget{Host: "connect.invalid", Port: "443", IP: net.ParseIP("172.16.70.10")},
+	}
+	clusterService.clusterConfigs = []*ClusterConfig{config}
+	registrationStarted := make(chan struct{})
+	releaseRegistration := make(chan struct{})
+	var registrationCalls atomic.Int32
+	clusterService.registerClusterFunc = func(*ClusterConfig) (bool, error) {
+		registrationCalls.Add(1)
+		close(registrationStarted)
+		<-releaseRegistration
+		return true, nil
+	}
+
+	connectDone := make(chan struct{})
+	go func() {
+		clusterService.Connect(config.GetClusterID())
+		close(connectDone)
+	}()
+	<-registrationStarted
+
+	unregisterDone := make(chan bool, 1)
+	go func() {
+		unregisterDone <- clusterService.UnregisterByRootID(config.GetClusterID())
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if registrationCalls.Load() != 1 {
+		t.Fatalf("注销应等待进行中的注册，注册调用次数: %d", registrationCalls.Load())
+	}
+	close(releaseRegistration)
+	if !<-unregisterDone {
+		t.Fatal("进行中的集群应被注销")
+	}
+	<-connectDone
+	if config.ClusterConnectStatus != constants.ClusterConnectStatusDisconnected || config.registrationToken == 0 {
+		t.Fatalf("注销后不得保持连接状态: %#v", config)
+	}
+}
+
+func TestStaleDirectRegistrationCannotReconnectAfterUnregister(t *testing.T) {
+	clusterService := &clusterService{}
+	config := &ClusterConfig{FileName: "stale-direct", ContextName: "mock", Source: ClusterConfigSourceMCP}
+	clusterService.clusterConfigs = []*ClusterConfig{config}
+	clusterService.registerClusterFunc = func(*ClusterConfig) (bool, error) {
+		t.Error("过期直接注册不得执行")
+		return true, nil
+	}
+
+	if !clusterService.unregisterWithReplacementLock(config.GetClusterID()) {
+		t.Fatal("集群应能注销")
+	}
+	barrier := config.registrationToken
+	_, err := clusterService.registerClusterNoLock(config, barrier-1)
+	if err == nil || config.ClusterConnectStatus == constants.ClusterConnectStatusConnected {
+		t.Fatalf("注销后过期注册应被拒绝: err=%v config=%#v", err, config)
+	}
+}
+
+func TestRegistrationTokenClaimCannotOverwriteDisconnectBarrier(t *testing.T) {
+	clusterService := &clusterService{}
+	clusterConfig := &ClusterConfig{FileName: "barrier", ContextName: "mock", Source: ClusterConfigSourceMCP}
+	staleToken := clusterService.registrationSequence.Add(1)
+	barrierToken := clusterService.registrationSequence.Add(1)
+	clusterService.clusterMu.Lock()
+	clusterConfig.registrationToken = barrierToken
+	clusterService.clusterMu.Unlock()
+
+	if clusterService.claimRegistrationTokenNoLock(clusterConfig, staleToken) {
+		t.Fatal("过期注册不得覆盖注销barrier")
+	}
+	if clusterConfig.registrationToken != barrierToken {
+		t.Fatalf("注销barrier被过期请求改写: %d", clusterConfig.registrationToken)
 	}
 }

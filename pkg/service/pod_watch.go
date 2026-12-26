@@ -39,19 +39,51 @@ func (p *podService) getTTL() time.Duration {
 }
 
 func (p *podService) ResetLifecycleData(selectedCluster string) {
+	p.ResetLifecycleDataGeneration(selectedCluster, p.nextGeneration(selectedCluster))
+}
+
+func (p *podService) ResetLifecycleDataGeneration(selectedCluster string, generation uint64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	if p.generations == nil {
+		p.generations = make(map[string]uint64)
+	}
+	p.generations[selectedCluster] = generation
 	delete(p.podLabels, selectedCluster)
 	p.CountList = slice.Filter(p.CountList, func(index int, item *StatusCount) bool {
 		return item.ClusterName != selectedCluster
 	})
 }
-func (p *podService) IncreasePodCount(selectedCluster string, pod *corev1.Pod) {
-	// 从CountList中看是否有该集群、该namespace的项，有则加1，无则创建为1
-	// 为避免并发操作统计错误，加一个锁
+
+func (p *podService) nextGeneration(selectedCluster string) uint64 {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	if p.generations == nil {
+		p.generations = make(map[string]uint64)
+	}
+	p.generations[selectedCluster]++
+	return p.generations[selectedCluster]
+}
 
+func (p *podService) lifecycleCurrentNoLock(selectedCluster string, generation uint64) bool {
+	current, ok := p.generations[selectedCluster]
+	if !ok {
+		return generation == 0
+	}
+	return current == generation
+}
+
+func (p *podService) getPodCount(selectedCluster string, namespace string) int {
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	for _, item := range p.CountList {
+		if item.ClusterName == selectedCluster && item.Namespace == namespace {
+			return item.PodCount
+		}
+	}
+	return 0
+}
+func (p *podService) IncreasePodCount(selectedCluster string, pod *corev1.Pod) {
 	ctx := utils2.GetContextWithAdmin()
 	cacheKey := fmt.Sprintf("%s/%s/%s/%s", "PodResourceUsage", pod.Namespace, pod.Name, pod.ResourceVersion)
 	table, err := utils.GetOrSetCache(kom.Cluster(selectedCluster).ClusterCache(), cacheKey, p.getTTL(), func() (*kom.ResourceUsageResult, error) {
@@ -63,12 +95,29 @@ func (p *podService) IncreasePodCount(selectedCluster string, pod *corev1.Pod) {
 		return
 	}
 
-	p.increasePodCountWithUsage(selectedCluster, pod, table)
+	p.increasePodCountWithUsage(selectedCluster, pod, table, 0)
 }
 
-func (p *podService) increasePodCountWithUsage(selectedCluster string, pod *corev1.Pod, table *kom.ResourceUsageResult) {
+func (p *podService) IncreasePodCountGeneration(selectedCluster string, pod *corev1.Pod, generation uint64) error {
+	ctx := utils2.GetContextWithAdmin()
+	cacheKey := fmt.Sprintf("%s/%s/%s/%s", "PodResourceUsage", pod.Namespace, pod.Name, pod.ResourceVersion)
+	table, err := utils.GetOrSetCache(kom.Cluster(selectedCluster).ClusterCache(), cacheKey, p.getTTL(), func() (*kom.ResourceUsageResult, error) {
+		tb, err := kom.Cluster(selectedCluster).WithContext(ctx).Name(pod.Name).Namespace(pod.Namespace).Resource(&v1.Pod{}).Ctl().Pod().ResourceUsage(kom.DenominatorLimit)
+		return tb, err
+	})
+	if err != nil {
+		return err
+	}
+	p.increasePodCountWithUsage(selectedCluster, pod, table, generation)
+	return nil
+}
+
+func (p *podService) increasePodCountWithUsage(selectedCluster string, pod *corev1.Pod, table *kom.ResourceUsageResult, generation uint64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+		return
+	}
 
 	h := slice.Filter(p.CountList, func(index int, item *StatusCount) bool {
 		return item.ClusterName == selectedCluster && item.Namespace == pod.Namespace
@@ -145,10 +194,21 @@ func (p *podService) increasePodCountWithUsage(selectedCluster string, pod *core
 }
 
 func (p *podService) ReducePodCount(selectedCluster string, pod *corev1.Pod) {
+	p.reducePodCountGeneration(selectedCluster, pod, 0)
+}
+
+func (p *podService) ReducePodCountGeneration(selectedCluster string, pod *corev1.Pod, generation uint64) {
+	p.reducePodCountGeneration(selectedCluster, pod, generation)
+}
+
+func (p *podService) reducePodCountGeneration(selectedCluster string, pod *corev1.Pod, generation uint64) {
 	// 从CountList中看是否有该集群、该namespace的项，有则减1，无则不操作
 	// 为避免并发操作统计错误，加一个锁
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+		return
+	}
 	h := slice.Filter(p.CountList, func(index int, item *StatusCount) bool {
 		return item.ClusterName == selectedCluster && item.Namespace == pod.Namespace
 	})
@@ -299,8 +359,7 @@ func (p *podService) Watch() {
 		clusters := ClusterService().ConnectedClusters()
 		for _, cluster := range clusters {
 			if !cluster.GetClusterWatchStatus("pod") {
-				selectedCluster := ClusterService().ClusterID(cluster)
-				watcher := p.watchSingleCluster(selectedCluster)
+				watcher := p.watchSingleCluster(cluster)
 				cluster.SetClusterWatchStarted("pod", watcher)
 			}
 		}
@@ -312,7 +371,9 @@ func (p *podService) Watch() {
 	klog.V(6).Infof("新增Pod状态定时更新任务【@every 1m】\n")
 }
 
-func (p *podService) watchSingleCluster(selectedCluster string) watch.Interface {
+func (p *podService) watchSingleCluster(cluster *ClusterConfig) watch.Interface {
+	selectedCluster := ClusterService().ClusterID(cluster)
+	generation := cluster.LifecycleGeneration()
 	// watch default 命名空间下 Pod资源 的变更
 	ctx := utils2.GetContextWithAdmin()
 
@@ -335,22 +396,33 @@ func (p *podService) watchSingleCluster(selectedCluster string) watch.Interface 
 			// 处理事件
 			switch event.Type {
 			case watch.Added:
+				if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+					continue
+				}
 				p.CacheAllocatedStatus(selectedCluster, &pod)
-				p.IncreasePodCount(selectedCluster, &pod)
+				if err := p.IncreasePodCountGeneration(selectedCluster, &pod, generation); err != nil {
+					klog.V(6).Infof("get pod resource error %s/%s: %v", pod.Namespace, pod.Name, err)
+				}
 				// 新增Pod时，保存Pod标签
-				p.UpdatePodLabels(selectedCluster, pod.Namespace, pod.Name, pod.Labels)
+				p.UpdatePodLabelsGeneration(selectedCluster, pod.Namespace, pod.Name, pod.Labels, generation)
 				klog.V(6).Infof("%s 添加Pod [ %s/%s ] 标签数量: %d\n", selectedCluster, pod.Namespace, pod.Name, len(pod.Labels))
 			case watch.Modified:
+				if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+					continue
+				}
 				p.RemoveCacheAllocatedStatus(selectedCluster, &pod)
 				p.CacheAllocatedStatus(selectedCluster, &pod)
 				// 修改Pod时，更新Pod标签
-				p.UpdatePodLabels(selectedCluster, pod.Namespace, pod.Name, pod.Labels)
+				p.UpdatePodLabelsGeneration(selectedCluster, pod.Namespace, pod.Name, pod.Labels, generation)
 				klog.V(6).Infof("%s 修改Pod [ %s/%s ] 标签数量: %d\n", selectedCluster, pod.Namespace, pod.Name, len(pod.Labels))
 			case watch.Deleted:
+				if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+					continue
+				}
 				p.RemoveCacheAllocatedStatus(selectedCluster, &pod)
-				p.ReducePodCount(selectedCluster, &pod)
+				p.ReducePodCountGeneration(selectedCluster, &pod, generation)
 				// 删除Pod时，删除Pod标签
-				p.DeletePodLabels(selectedCluster, pod.Namespace, pod.Name)
+				p.DeletePodLabelsGeneration(selectedCluster, pod.Namespace, pod.Name, generation)
 				klog.V(6).Infof("%s 删除Pod [ %s/%s ]\n", selectedCluster, pod.Namespace, pod.Name)
 			}
 		}

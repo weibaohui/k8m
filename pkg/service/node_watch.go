@@ -14,7 +14,8 @@ import (
 
 type nodeService struct {
 	// 存储节点标签的map，key为集群ID，value为该集群下所有节点的标签map
-	nodeLabels map[string][]*NodeLabels
+	nodeLabels  map[string][]*NodeLabels
+	generations map[string]uint64
 	// 用于保护map的并发访问
 	lock sync.RWMutex
 }
@@ -27,15 +28,52 @@ type NodeLabels struct {
 }
 
 func (n *nodeService) ResetLifecycleData(selectedCluster string) {
+	n.ResetLifecycleDataGeneration(selectedCluster, n.nextGeneration(selectedCluster))
+}
+
+func (n *nodeService) ResetLifecycleDataGeneration(selectedCluster string, generation uint64) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
+	if n.generations == nil {
+		n.generations = make(map[string]uint64)
+	}
+	n.generations[selectedCluster] = generation
 	delete(n.nodeLabels, selectedCluster)
+}
+
+func (n *nodeService) nextGeneration(selectedCluster string) uint64 {
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	if n.generations == nil {
+		n.generations = make(map[string]uint64)
+	}
+	n.generations[selectedCluster]++
+	return n.generations[selectedCluster]
+}
+
+func (n *nodeService) lifecycleCurrentNoLock(selectedCluster string, generation uint64) bool {
+	current, ok := n.generations[selectedCluster]
+	if !ok {
+		return generation == 0
+	}
+	return current == generation
 }
 
 // UpdateNodeLabels 更新节点的标签
 func (n *nodeService) UpdateNodeLabels(selectedCluster string, nodeName string, labels map[string]string) {
+	n.updateNodeLabelsGeneration(selectedCluster, nodeName, labels, 0)
+}
+
+func (n *nodeService) UpdateNodeLabelsGeneration(selectedCluster string, nodeName string, labels map[string]string, generation uint64) {
+	n.updateNodeLabelsGeneration(selectedCluster, nodeName, labels, generation)
+}
+
+func (n *nodeService) updateNodeLabelsGeneration(selectedCluster string, nodeName string, labels map[string]string, generation uint64) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
+	if !n.lifecycleCurrentNoLock(selectedCluster, generation) {
+		return
+	}
 	if n.nodeLabels == nil {
 		n.nodeLabels = make(map[string][]*NodeLabels)
 	}
@@ -64,8 +102,19 @@ func (n *nodeService) UpdateNodeLabels(selectedCluster string, nodeName string, 
 
 // DeleteNodeLabels 删除节点的标签
 func (n *nodeService) DeleteNodeLabels(selectedCluster string, nodeName string) {
+	n.deleteNodeLabelsGeneration(selectedCluster, nodeName, 0)
+}
+
+func (n *nodeService) DeleteNodeLabelsGeneration(selectedCluster string, nodeName string, generation uint64) {
+	n.deleteNodeLabelsGeneration(selectedCluster, nodeName, generation)
+}
+
+func (n *nodeService) deleteNodeLabelsGeneration(selectedCluster string, nodeName string, generation uint64) {
 	n.lock.Lock()
 	defer n.lock.Unlock()
+	if !n.lifecycleCurrentNoLock(selectedCluster, generation) {
+		return
+	}
 	if nodeList, ok := n.nodeLabels[selectedCluster]; ok {
 		for i, node := range nodeList {
 			if node.NodeName == nodeName {
@@ -128,7 +177,9 @@ func (n *nodeService) GetUniqueLabels(selectedCluster string) map[string]string 
 	return uniqueLabels
 }
 
-func (n *nodeService) watchSingleCluster(selectedCluster string) watch.Interface {
+func (n *nodeService) watchSingleCluster(cluster *ClusterConfig) watch.Interface {
+	selectedCluster := ClusterService().ClusterID(cluster)
+	generation := cluster.LifecycleGeneration()
 	// watch Node资源的变更
 	var watcher watch.Interface
 	var node v1.Node
@@ -151,15 +202,15 @@ func (n *nodeService) watchSingleCluster(selectedCluster string) watch.Interface
 			switch event.Type {
 			case watch.Added:
 				// 新增节点时，保存节点标签
-				n.UpdateNodeLabels(selectedCluster, node.Name, node.Labels)
+				n.UpdateNodeLabelsGeneration(selectedCluster, node.Name, node.Labels, generation)
 				klog.V(6).Infof("%s 添加Node [ %s ] 标签数量: %d\n", selectedCluster, node.Name, len(node.Labels))
 			case watch.Modified:
 				// 修改节点时，更新节点标签
-				n.UpdateNodeLabels(selectedCluster, node.Name, node.Labels)
+				n.UpdateNodeLabelsGeneration(selectedCluster, node.Name, node.Labels, generation)
 				klog.V(6).Infof("%s 修改Node [ %s ] 标签数量: %d\n", selectedCluster, node.Name, len(node.Labels))
 			case watch.Deleted:
 				// 删除节点时，删除节点标签
-				n.DeleteNodeLabels(selectedCluster, node.Name)
+				n.DeleteNodeLabelsGeneration(selectedCluster, node.Name, generation)
 				klog.V(6).Infof("%s 删除Node [ %s ]\n", selectedCluster, node.Name)
 			}
 		}
@@ -178,8 +229,7 @@ func (n *nodeService) Watch() {
 			selectedCluster := ClusterService().ClusterID(cluster)
 			n.SyncNodeStatus(selectedCluster)
 			if !cluster.GetClusterWatchStatus("node") {
-				selectedCluster := ClusterService().ClusterID(cluster)
-				watcher := n.watchSingleCluster(selectedCluster)
+				watcher := n.watchSingleCluster(cluster)
 				cluster.SetClusterWatchStarted("node", watcher)
 			}
 			klog.V(6).Infof("执行定时更新Node状态%s", selectedCluster)

@@ -14,8 +14,19 @@ type PodLabels struct {
 
 // UpdatePodLabels 更新Pod的标签
 func (p *podService) UpdatePodLabels(selectedCluster string, namespace string, podName string, labels map[string]string) {
+	p.updatePodLabelsGeneration(selectedCluster, namespace, podName, labels, 0)
+}
+
+func (p *podService) UpdatePodLabelsGeneration(selectedCluster string, namespace string, podName string, labels map[string]string, generation uint64) {
+	p.updatePodLabelsGeneration(selectedCluster, namespace, podName, labels, generation)
+}
+
+func (p *podService) updatePodLabelsGeneration(selectedCluster string, namespace string, podName string, labels map[string]string, generation uint64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+		return
+	}
 	if p.podLabels == nil {
 		p.podLabels = make(map[string][]*PodLabels)
 	}
@@ -45,8 +56,19 @@ func (p *podService) UpdatePodLabels(selectedCluster string, namespace string, p
 
 // DeletePodLabels 删除Pod的标签
 func (p *podService) DeletePodLabels(selectedCluster string, namespace string, podName string) {
+	p.deletePodLabelsGeneration(selectedCluster, namespace, podName, 0)
+}
+
+func (p *podService) DeletePodLabelsGeneration(selectedCluster string, namespace string, podName string, generation uint64) {
+	p.deletePodLabelsGeneration(selectedCluster, namespace, podName, generation)
+}
+
+func (p *podService) deletePodLabelsGeneration(selectedCluster string, namespace string, podName string, generation uint64) {
 	p.lock.Lock()
 	defer p.lock.Unlock()
+	if !p.lifecycleCurrentNoLock(selectedCluster, generation) {
+		return
+	}
 	if podList, ok := p.podLabels[selectedCluster]; ok {
 		for i, pod := range podList {
 			if pod.Namespace == namespace && pod.PodName == podName {
