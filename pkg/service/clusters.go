@@ -643,6 +643,70 @@ func (c *clusterService) AddToClusterList(clusterConfig *ClusterConfig) {
 	c.clusterConfigs = append(c.clusterConfigs, clusterConfig)
 }
 
+// RegisterKubeconfigByID 通过 kubeconfig 内容注册集群，并保持 ClusterService 与 kom 的状态一致。
+// 该方法只应由已通过平台管理员鉴权的入口调用：kubeconfig 中的 server 是受控管理操作的一部分，
+// 匿名 MCP 工具不得触发其连接与发现请求。
+func (c *clusterService) RegisterKubeconfigByID(clusterID, kubeconfigContent string) (*ClusterConfig, error) {
+	clusterID = strings.TrimSpace(clusterID)
+	if clusterID == "" {
+		return nil, fmt.Errorf("集群标识不能为空")
+	}
+	if strings.ContainsAny(clusterID, "/?#") {
+		return nil, fmt.Errorf("集群标识不能包含 /、? 或 #")
+	}
+	if strings.TrimSpace(kubeconfigContent) == "" {
+		return nil, fmt.Errorf("kubeconfig内容不能为空")
+	}
+
+	config, err := clientcmd.Load([]byte(kubeconfigContent))
+	if err != nil {
+		return nil, fmt.Errorf("解析kubeconfig失败: %w", err)
+	}
+	contextName := config.CurrentContext
+	context, ok := config.Contexts[contextName]
+	if !ok || context == nil {
+		return nil, fmt.Errorf("kubeconfig缺少当前context: %s", contextName)
+	}
+	cluster, ok := config.Clusters[context.Cluster]
+	if !ok || cluster == nil {
+		return nil, fmt.Errorf("kubeconfig当前context缺少集群配置: %s", context.Cluster)
+	}
+
+	clusterConfig := &ClusterConfig{
+		FileName:             clusterID,
+		ContextName:          contextName,
+		UserName:             context.AuthInfo,
+		ClusterName:          context.Cluster,
+		Namespace:            context.Namespace,
+		kubeConfig:           []byte(kubeconfigContent),
+		Server:               cluster.Server,
+		ClusterConnectStatus: constants.ClusterConnectStatusDisconnected,
+		Source:               ClusterConfigSourceDB,
+	}
+	c.AddToClusterList(clusterConfig)
+
+	if _, err := c.RegisterCluster(clusterConfig); err != nil {
+		return clusterConfig, err
+	}
+	return clusterConfig, nil
+}
+
+// UnregisterByRootID 注销由 RegisterKubeconfigByID 引入的集群，同步清理连接状态和自动重连。
+func (c *clusterService) UnregisterByRootID(clusterID string) bool {
+	if clusterConfig := c.GetClusterByID(clusterID); clusterConfig != nil {
+		c.Disconnect(clusterConfig.GetClusterID())
+		return true
+	}
+	for _, clusterConfig := range c.clusterConfigs {
+		if clusterConfig == nil || clusterConfig.FileName != clusterID {
+			continue
+		}
+		c.Disconnect(clusterConfig.GetClusterID())
+		return true
+	}
+	return false
+}
+
 // Deprecated
 // RegisterClustersInDir 注册集群,扫描文件夹下的kubeconfig文件，注册集群
 func (c *clusterService) RegisterClustersInDir(path string) {

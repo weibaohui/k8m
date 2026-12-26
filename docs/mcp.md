@@ -34,6 +34,13 @@ MCP开放访问链接将MCP权限绑定到创建用户的权限上。也就是�
 内置MCP Server 管理范围与k8m 纳管的集群范围一致。
 界面内已连接的集群均可使用。
 
+#### 集群注册与模板保存权限
+`register_k8s_cluster`、`unregister_k8s_cluster` 与平台后台的集群管理接口保持同一权限边界，仅平台管理员可调用。匿名或普通用户会话调用会被拒绝。`register_k8s_cluster` 的 `kubeconfig_content` 会触发对 `server` 地址的连接和发现请求，请仅交给可信的平台管理员使用。
+`save_k8s_yaml_template` 必须携带有效的 `mcpKey` 或 `Authorization: Bearer <token>`；模板会记录实际创建人，匿名调用不会写库。
+
+#### MCP 路径密钥升级
+升级时会自动把旧版 8 位 `mcpKey` 轮换为高熵凭证，旧地址仍可在 30 天宽限期内使用，现有会话不会立即断开。请尽快从`个人中心--开放MCP`复制新地址，并更新 MCP 客户端；宽限期结束后旧地址自动失效。旧路径密钥只保留哈希，不再明文留存。
+
 #### 配置MCP工具
 ##### 配置Trae
 1. 进入Trae设置界面

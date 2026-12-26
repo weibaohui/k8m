@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -14,8 +13,6 @@ import (
 	"github.com/weibaohui/k8m/pkg/comm/utils/amis"
 	uModels "github.com/weibaohui/k8m/pkg/models"
 	"github.com/weibaohui/k8m/pkg/plugins/modules/mcp_runtime/models"
-
-	"gorm.io/gorm"
 
 	"k8s.io/klog/v2"
 )
@@ -156,30 +153,22 @@ func (m *mcpService) GetAllEnabledTools() []openai.Tool {
 }
 
 func (m *mcpService) GetUserByMCPKey(mcpKey string) (string, error) {
-	params := &dao.Params{}
 	md := &models.McpKey{}
-	queryFunc := func(db *gorm.DB) *gorm.DB {
-		return db.Select("username").Where(" mcp_key = ?", mcpKey)
-	}
-	item, err := md.GetOne(params, queryFunc)
+	username, err := md.GetOwnerByValueWithDB(dao.DB(), mcpKey, time.Now())
 	if err != nil {
 		return "", err
-	}
-
-	if item.Username == "" {
-		return "", errors.New("username is empty")
 	}
 
 	// 检测用户是否被禁用
 	user := &uModels.User{}
-	disabled, err := user.IsDisabled(item.Username)
+	disabled, err := user.IsDisabled(username)
 	if err != nil {
 		return "", err
 	}
 	if disabled {
-		return "", fmt.Errorf("用户[%s]被禁用", item.Username)
+		return "", fmt.Errorf("用户[%s]被禁用", username)
 	}
-	return item.Username, nil
+	return username, nil
 }
 
 // BuildMCPToolName 构建完整的工具名称

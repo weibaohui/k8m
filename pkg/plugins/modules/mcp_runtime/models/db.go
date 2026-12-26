@@ -12,8 +12,10 @@ func InitDB() error {
 		&MCPToolLog{},
 		&McpKey{},
 	)
-
-	return err
+	if err != nil {
+		return err
+	}
+	return MigrateLegacyMCPKeys()
 }
 
 func UpgradeDB(fromVersion string, toVersion string) error {
@@ -25,6 +27,10 @@ func UpgradeDB(fromVersion string, toVersion string) error {
 		&McpKey{},
 	); err != nil {
 		klog.V(6).Infof("自动迁移 MCP 插件数据库失败: %v", err)
+		return err
+	}
+	if err := MigrateLegacyMCPKeys(); err != nil {
+		klog.V(6).Infof("迁移旧 MCP 密钥失败: %v", err)
 		return err
 	}
 	klog.V(6).Infof("升级 MCP 插件数据库完成")
